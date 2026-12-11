@@ -714,8 +714,7 @@ void Window::showOverrides() {
       case 3: engine->noAck(n, false); break;
       case 4: engine->unshelve(n); break;
       case 5:
-        doc.beepSeverity = configuredBeepSeverity;
-        if (logging) logging->operation(nullptr, "Restore ALH beep severity " + severityName(doc.beepSeverity));
+        engine->setFacilityBeep(configuredBeepSeverity, true);
         break;
       }
     }

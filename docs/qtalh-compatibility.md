@@ -125,9 +125,11 @@ descriptors or polling timer.
 Channel startup severity commands use ALH's initial ERROR baseline: an initial
 MAJOR or NO_ALARM invokes matching DOWN commands, while an initial ERROR does
 not invoke channel severity commands. Startup severity outputs are published once;
-group startup commands retain their separate initial aggregate behavior. Empty
-groups and groups containing only cancelled channels publish their initial severity
-output in global active mode. Descriptions use read-only string
+group startup commands retain their separate initial aggregate behavior.
+In global active mode, a group with no enabled channels publishes its initial
+severity after startup force calculations. Otherwise the first enabled channel
+event publishes the group severity, even if it remains at ERROR after a startup
+force cancelled or disabled another channel. Descriptions use read-only string
 subscriptions, preserving readable text even when global alarm writes are denied.
 Initially disabled channels publish -1
 in global active mode, including channels that are also cancelled. Startup ACKT
@@ -233,6 +235,10 @@ database records for ALH phrases need updating:
 | Modify Mask | `Modify Mask <bit> <Off\|On\|Reset>` | `Channel Mask [Enable / Disable] ON <mask>` or `Group Mask [...]` |
 | Force PV Apply | `Change Force PV <directive>`, `Disable Force PV`, or `Enable Force PV` | `Channel forcePV modified <mask> [value] [pv]` (group text has a leading space) |
 | Beep Severity | `Set beep severity <severity>` | `Beep Severity set to <severity>` |
+
+Changing the facility threshold to ERROR and restoring the default records
+`Set ALH beep severity ERROR` and `Restore ALH beep severity MINOR`.
+Selecting the current threshold again adds no record.
 
 QtALH's automatic force and reset records omit the force value and PV name that
 ALH includes. Database codes 7–10 are the same in both.

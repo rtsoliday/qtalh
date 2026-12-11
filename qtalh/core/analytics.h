@@ -15,6 +15,7 @@ struct AnalyticsChannel {
   QStringList ancestors;
   bool removed = false, ambiguous = false, available = false, initialized = false;
   bool standingUnknown = true, ackUnknown = true;
+  bool lastActivationSuppressed = false;
   int severity = 0, unack = 0, flags = 0;
   qint64 last = 0, lastUtc = 0, standingSince = 0, ackSince = 0;
   qint64 retiredAt = 0;

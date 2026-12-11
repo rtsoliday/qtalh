@@ -24,7 +24,6 @@ void add(AnalyticsStats& a, const AnalyticsStats& b) {
   a.ackCount += b.ackCount;
   a.ackSumMs += b.ackSumMs;
   a.ackMaxMs = qMax(a.ackMaxMs, b.ackMaxMs);
-  a.lastActivationUtc = qMax(a.lastActivationUtc, b.lastActivationUtc);
   a.gaps += b.gaps;
   a.incomplete += b.incomplete;
   a.peak = qMax(a.peak, b.peak);
@@ -131,6 +130,8 @@ void AlarmAnalytics::append(int i, AnalyticsRecord r) {
   if (r.priorAvailable)
     interval(c.totals[r.priorFlags != 0], r.priorSeverity, r.time - r.from);
   point(c.totals[r.flags != 0], r);
+  if (r.activation)
+    c.lastActivationSuppressed = r.flags != 0;
   data.records.push_back(r);
   // Compaction remaps channels; callers still hold a reference to this channel.
   trimRecords(r.time);
@@ -370,10 +371,15 @@ AnalyticsReport AlarmAnalytics::query(const AnalyticsSnapshot& s, const Analytic
     AnalyticsRow r;
     r.channel = c;
     if (!q.rangeMs) {
-      if (q.suppression != 2)
+      if (q.suppression == 1 || q.suppression == 2) {
+        r.stats = c.totals[q.suppression - 1];
+      } else {
         add(r.stats, c.totals[0]);
-      if (q.suppression != 1)
         add(r.stats, c.totals[1]);
+        // Wall time can go backwards. Keep the timestamp of the last event
+        // in observation order, even after its history record is evicted.
+        r.stats.lastActivationUtc = c.totals[c.lastActivationSuppressed].lastActivationUtc;
+      }
     }
     if (c.available && selected(c.flags, q.suppression)) {
       if (c.severity > 0)

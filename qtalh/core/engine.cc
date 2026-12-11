@@ -61,7 +61,7 @@ Engine::Engine(Document& d, EngineOptions o, PvService* p) : options(o), documen
       s.filterCount = f[0].toInt();
       s.filterSeconds = f[1].toInt();
       if (s.filterCount > 0)
-        s.edges.fill(0, 2 * s.filterCount);
+        s.edges.reserve(2 * s.filterCount);
     }
     states.insert(n, s);
   }
@@ -152,9 +152,11 @@ void Engine::start() {
   if (options.global && !options.passive)
     for (auto n : document.nodes()) {
       auto name = n->option("SEVRPV");
-      if (n->group && !awaitingEvent.contains(n) && !states[n].initialized && !name.isEmpty() &&
-          name != "-")
+      if (n->group && !awaitingEvent.contains(n) && !states[n].severitySubmitted &&
+          !name.isEmpty() && name != "-") {
+        states[n].severitySubmitted = true;
         pv->put(name, states[n].severity, WriteKind::Severity);
+      }
     }
   auto heartbeat = fields(document.root->option("HEARTBEATPV"));
   if (!heartbeat.isEmpty()) {
@@ -360,11 +362,8 @@ void Engine::propagate(Node* n, const State& before, ObservationCause cause,
     // Publish the first aggregate state even when those counts stay ERROR.
     bool first = !g.initialized;
     int previous = first ? 0 : g.severity;
-    // Possible inherited ALH bug, deferred: startup Cancel/Disable can mark
-    // this group initialized without publishing its SEVRPV. If a remaining
-    // channel's first event leaves the aggregate at ERROR, no initial output
-    // is sent. Track output publication separately in a later change; retain
-    // the current initialization and Cancel/Disable behavior for now.
+    // A startup force can establish the command baseline without publishing
+    // SEVRPV. The first enabled event must still publish an unchanged ERROR.
     if (severityEvent) g.initialized = true;
     g.counts[effective(before)]--;
     g.counts[effective(s)]++;
@@ -389,11 +388,13 @@ void Engine::propagate(Node* n, const State& before, ObservationCause cause,
     if (severityEvent) severityCommands(p, previous, g.severity);
     // ALH's Cancel/Disable paths update group state and commands without
     // publishing group SEVRPVs. Monitors and cached Add/Enable alarms do publish.
-    if (publishGroupSeverity && severityEvent && (first || previous != g.severity) &&
+    if (publishGroupSeverity && severityEvent && (!g.severitySubmitted || previous != g.severity) &&
         options.global && !options.passive && pv) {
       auto name = p->option("SEVRPV");
-      if (!name.isEmpty() && name != "-")
+      if (!name.isEmpty() && name != "-") {
+        g.severitySubmitted = true; // The PV service handles deferred delivery.
         pv->put(name, g.severity, WriteKind::Severity);
+      }
     }
   }
   s.beep = beep(s);
@@ -540,7 +541,7 @@ void Engine::event(Node* n, Event e) {
   auto reset = [&] {
     s.filterUntil = 0;
     s.edgeIndex = 0;
-    std::fill(s.edges.begin(), s.edges.end(), 0);
+    s.edges.clear();
   };
   if (s.severity == 0 && e.severity == 0) {
     if (e.acks == 0)
@@ -584,8 +585,10 @@ void Engine::event(Node* n, Event e) {
     }
   }
   if (s.filterCount > 0 && ((previous.severity == 0) != (e.severity == 0))) {
-    qint64 old = s.edges[s.edgeIndex];
-    if (old && elapsed - old <= 1000LL * s.filterSeconds) {
+    // Zero is a valid timestamp. Fill the ring before comparing its oldest edge.
+    if (s.edges.size() < 2 * s.filterCount) {
+      s.edges.append(elapsed);
+    } else if (elapsed - s.edges[s.edgeIndex] <= 1000LL * s.filterSeconds) {
       reset();
       process(n, e, time);
     } else {
@@ -760,7 +763,7 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
       s.awaitingObservation = true;
       s.filterUntil = s.filterStarted = 0;
       s.edgeIndex = 0;
-      std::fill(s.edges.begin(), s.edges.end(), 0);
+      s.edges.clear();
       s.pending = {};
     }
     if (mask[Cancel] && !old.mask[Cancel]) {
@@ -1076,6 +1079,12 @@ void Engine::setBeep(Node* n, int v) {
   rebuildPresentation();
   logOperation(n, "Set beep severity " + severityName(v));
 }
+void Engine::setFacilityBeep(int severity, bool restore) {
+  if (document.beepSeverity == severity) return;
+  document.beepSeverity = severity;
+  logOperation(nullptr, (restore ? "Restore ALH beep severity " : "Set ALH beep severity ") +
+                            severityName(severity));
+}
 void Engine::setSilenceCurrent(bool enabled) {
   if (silenceCurrent == enabled) return;
   silenceCurrent = enabled;
@@ -1221,7 +1230,10 @@ ChannelUpdate Engine::snapshot(const SnapshotMetadata& metadata, const State& s,
   u.cancelled = s.mask[Cancel]; u.disabled = s.mask[Disable];
   u.noAck = s.mask[Ack]; u.shelved = s.shelf.until != 0;
   u.available = s.initialized && !s.awaitingObservation && s.severity < 4 && !u.cancelled;
-  u.communicationError = options.global && s.observedSeverity == ErrorSeverity;
+  // A filter can delay the displayed ERROR while monitoring is already lost.
+  // Pause notification delivery even if the last IOC ACKS is still latched.
+  u.communicationError = options.global &&
+                         (s.awaitingObservation || s.observedSeverity == ErrorSeverity);
   u.observedAt = observedAt;
   return u;
 }
@@ -1418,7 +1430,7 @@ void Engine::processDeadlines(qint64 t, qint64 elapsed) {
       if (timeout.filter && !s.mask[Cancel] && s.filterUntil == timeout.deadline) {
         s.filterUntil = 0;
         s.edgeIndex = 0;
-        std::fill(s.edges.begin(), s.edges.end(), 0);
+        s.edges.clear();
         process(n, s.pending, s.filterStarted);
       } else if (!timeout.filter && s.noAckUntil == timeout.deadline) {
         noAck(n, false);

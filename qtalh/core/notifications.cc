@@ -766,6 +766,8 @@ void NotificationPolicy::tick(qint64 now, int queueLimit) {
     }
     if (pos < source.alarms.size())
       throttled_ = true;
+    else
+      live.remove(it.key()); // The next batch needs a fresh collection window.
   }
   if (throttled_ && !wasThrottled && activity)
     activity("Throttled: queue capacity reached; due alarms retained");
@@ -811,7 +813,7 @@ bool NotificationPolicy::revalidate(NotificationEnvelope& e) {
   }
   return !e.alarms.isEmpty();
 }
-bool NotificationPolicy::take(NotificationEnvelope& e, qint64 now) {
+bool NotificationPolicy::take(NotificationEnvelope& e, qint64 now, int queueLimit) {
   for (int i = 0; i < queue.size();) {
     if (!revalidate(queue[i])) {
       if (activity)
@@ -826,18 +828,27 @@ bool NotificationPolicy::take(NotificationEnvelope& e, qint64 now) {
       continue;
     }
     const bool resolution = queue[i].kind == "resolution";
-    bool waiting = false;
-    for (const auto& a : queue[i].alarms) {
+    auto waiting = [&](const NotificationAlarm& a) {
       const auto channel = channels.constFind(a.state.identity);
       const auto episode = resolution ? episodes.cend() : episodes.constFind(a.episode);
-      if (channel == channels.cend() || !channel->initialized ||
-          (episode != episodes.cend() && episode->waiting)) {
-        waiting = true;
-        break;
-      }
-    }
-    if (!waiting) {
+      return channel == channels.cend() || !channel->initialized ||
+             (episode != episodes.cend() && episode->waiting);
+    };
+    auto& batch = queue[i];
+    const int held = std::count_if(batch.alarms.cbegin(), batch.alarms.cend(), waiting);
+    if (!held) {
       e = queue.takeAt(i);
+      return true;
+    }
+    // A disconnected peer must not hold up other alarms in an unsent batch.
+    // Keep retries together under their original deduplication ID, and leave
+    // room for the submitted part to return to the queue on a failed attempt.
+    if (held < batch.alarms.size() && !batch.attempts && queue.size() < queueLimit) {
+      std::stable_partition(batch.alarms.begin(), batch.alarms.end(), waiting);
+      e = batch;
+      e.id = notificationId();
+      e.alarms = batch.alarms.mid(held);
+      batch.alarms.resize(held);
       return true;
     }
     ++i;

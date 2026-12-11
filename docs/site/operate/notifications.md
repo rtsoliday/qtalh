@@ -86,6 +86,9 @@ Only initialized channels with outstanding acknowledgement severity at or above
 the subscription threshold start an episode. The initial ERROR placeholder does
 not qualify. A recovered transient that remains latched continues its episode.
 Severity changes update the message's state without restarting its timer.
+In global mode, a connection or access failure pauses alarm delivery as soon
+as monitoring is lost, even if an alarm filter delays the displayed ERROR.
+A fresh observation lets QtALH recheck the alarm before delivery resumes.
 
 Each stage sends once to each selected destination. There are no repeating
 reminders within an episode. Acknowledgement or a nonlatched clear cancels pending
@@ -116,7 +119,11 @@ ambiguous releases that channel's cooldowns.
 Due alarms for the same subscription, stage, and destination are collected for
 10 seconds. Envelopes contain at most 100 alarms and 256 KiB of JSON; large batches
 are split. Value snapshots are limited to 4,096 characters. State and acknowledgement
-are checked again before each attempt; queued value snapshots are retained.
+are checked again before each attempt, and queued value snapshots are retained.
+If a channel is waiting for a fresh observation, QtALH can send the other
+alarms in an unsent batch separately when queue space permits. Each part gets
+its own message ID. After the first attempt, retries keep the original message
+ID and wait for all remaining alarms in that message to be ready.
 
 There is at most one attempt per destination every 10 seconds, four simultaneous
 attempts per runtime, and 1,000 queued envelopes. Due work remains pending when

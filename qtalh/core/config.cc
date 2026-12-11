@@ -600,10 +600,12 @@ public:
             if (!trigger.startsWith("UP_") && !trigger.startsWith("DOWN_"))
               fail("Severity trigger must start UP_ or DOWN_");
             trigger = trigger.mid(trigger.startsWith("DOWN_") ? 5 : 3);
-            // Possible inherited ALH bug, deferred: DOWN_ALARM is accepted
-            // here but cannot match the dispatcher, which only implements
-            // UP_ALARM. Reject it with guidance to use DOWN_NO_ALARM or
-            // DOWN_ANY in a later validation change; retain acceptance now.
+            // Keep existing configurations loadable without activating a
+            // previously dormant command when an alarm clears.
+            if (args[0] == "DOWN_ALARM")
+              doc.warnings << (file.isEmpty() ? QString() : file + ": ") +
+                  QString("Line %1: $SEVRCOMMAND DOWN_ALARM never runs. Use DOWN_NO_ALARM "
+                          "for a clear or DOWN_ANY for any decrease.").arg(i + 1);
             if (trigger != "ANY" && trigger != "ALARM") {
               const auto canonical = severityName(severity(trigger));
               value = (args[0].startsWith("DOWN_") ? "DOWN_" : "UP_") + canonical +

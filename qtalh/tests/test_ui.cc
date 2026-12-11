@@ -3407,6 +3407,22 @@ private slots:
       QVERIFY2(player->error() == QMediaPlayer::NoError, qPrintable(player->errorString()));
       QVERIFY(player->duration() > 0);
     }
+    // Silence during a clip must stop the player, not just prevent its next start.
+    auto playing = [&] {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+      return player->playbackState() == QMediaPlayer::PlayingState;
+#else
+      return player->state() == QMediaPlayer::PlayingState;
+#endif
+    };
+    for (bool acknowledge : {false, true}) {
+      engine.setSilenceCurrent(false);
+      QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
+      QTRY_VERIFY(playing());
+      if (acknowledge) engine.acknowledge(w->document().channels()[0]);
+      else engine.setSilenceCurrent(true);
+      QVERIFY(!engine.audible()); QVERIFY(!playing());
+    }
   }
   void rejectAmbiguousGroupInsertion() {
     auto w = std::make_unique<Window>(parseConfig("GROUP NULL root\n"), options(true), false);
@@ -6247,9 +6263,15 @@ private slots:
                      ->isEnabled(), bit != AckT);
   }
   void facilityBeepOverrideCanBeRestored() {
-    auto w = std::make_unique<Window>(sample(), options(false), false);
-    // This is the same setting changed by Setup -> ALH Beep Severity.
-    w->document().beepSeverity = 4;
+    QTemporaryDir dir;
+    auto o = options(false); o.noLog = false;
+    o.alarmFile = dir.filePath("alarm"); o.opmodFile = dir.filePath("ops");
+    auto w = std::make_unique<Window>(sample(), o, false);
+    for (auto menu : w->findChildren<QMenu*>())
+      if (menu->title() == "ALH Beep Severity...")
+        for (auto action : menu->actions())
+          if (action->text() == "ERROR") { action->trigger(); action->trigger(); }
+    QCOMPARE(w->document().beepSeverity, 4);
     w->findChild<QAction*>("Runtime Overrides...")->trigger();
     auto dialog = w->findChild<QDialog*>("runtimeOverridesDialog");
     auto table = dialog->findChild<QTableWidget*>("runtimeOverridesTable");
@@ -6259,6 +6281,10 @@ private slots:
     dialog->findChild<QPushButton*>("restoreOverrides")->click();
     QCOMPARE(w->document().beepSeverity, 1);
     QCOMPARE(table->rowCount(), 0);
+    QFile audit(o.opmodFile); QVERIFY(audit.open(QIODevice::ReadOnly));
+    const auto records = audit.readAll();
+    QCOMPARE(records.count("Set ALH beep severity ERROR"), 1);
+    QCOMPARE(records.count("Restore ALH beep severity MINOR"), 1);
   }
   void alarmDetailsDescribeHeldRecovery() {
     auto w = std::make_unique<Window>(parseConfig("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER 0 10\n"), options(false), false);

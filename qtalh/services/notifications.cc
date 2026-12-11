@@ -247,7 +247,7 @@ void NotificationService::pump() {
     return;
   policy.tick(monotonicNow(), 1000 - inFlight);
   NotificationEnvelope e;
-  while (inFlight < 4 && policy.take(e, monotonicNow()))
+  while (inFlight < 4 && policy.take(e, monotonicNow(), 1000 - inFlight))
     dispatch(e);
 }
 QString NotificationService::validateWebhook(const NotificationDestination& d) {

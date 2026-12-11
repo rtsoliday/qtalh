@@ -69,6 +69,31 @@ private slots:
     QVERIFY(r.rows[0].chattering);
     QCOMPARE(report(a, 110000).rows[0].currentActivations, 0);
   }
+  void sessionUsesActivationOrderAfterClockCorrection() {
+    for (bool shelved : {false, true}) {
+      AlarmAnalytics a;
+      auto normal = sample();
+      auto alarm = sample("pv", 2, 2);
+      a.reconcile({normal}, 0, 1000);
+      a.observe({{}, normal}, 0, 1000);
+      alarm.shelved = shelved;
+      a.observe({{}, alarm}, 100, 1100);
+      a.observe({{}, normal}, 200, 1200);
+      alarm.shelved = !shelved;
+      a.observe({{}, alarm}, 300, 900);
+      const auto snapshot = a.snapshot(400, 1000);
+      for (int filter : {0, 1, 2}) {
+        auto q = session();
+        q.suppression = filter;
+        const auto totals = AlarmAnalytics::query(snapshot, q).rows.first().stats;
+        q.rangeMs = 1000;
+        const auto recent = AlarmAnalytics::query(snapshot, q).rows.first().stats;
+        QCOMPARE(totals.activations, filter ? 1LL : 2LL);
+        QCOMPARE(totals.lastActivationUtc, recent.lastActivationUtc);
+        if (!filter) QCOMPARE(totals.lastActivationUtc, 900LL);
+      }
+    }
+  }
   void channelInstanceIdentifiers() {
     // Exported as channel_instance: unique RFC 4122 version 4 identifiers.
     AlarmAnalytics a(0, 1700000000000);

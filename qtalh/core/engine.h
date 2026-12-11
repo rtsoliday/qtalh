@@ -64,6 +64,8 @@ struct State {
   Presentation presentation;
   QString value, description;
   bool initialized = false, forceDisabled = false;
+  // Group commands can establish a baseline before the first SEVRPV output.
+  bool severitySubmitted = false;
   // Cancel and filtered monitoring failures invalidate observation coverage.
   bool awaitingObservation = true;
   // Deadlines/edges use monotonic time; filterStarted is the event wall timestamp.
@@ -169,6 +171,7 @@ public:
   int disabledForces() const { return forceDisabledCount; }
   void configureForce(Node*, const QVector<Directive>&, bool disabled);
   void setBeep(Node*, int);
+  void setFacilityBeep(int severity, bool restore = false);
   bool audible() const;
   void setSilenceCurrent(bool);
   void setSilenceForever(bool);

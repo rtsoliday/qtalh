@@ -512,6 +512,83 @@ private slots:
     NotificationEnvelope e;
     QVERIFY(!p.take(e, 70000));
   }
+  void waitingChannelDoesNotBlockUnsentBatch() {
+    for (const bool reload : {false, true}) {
+      NotificationPolicy p; configure(p);
+      auto a = alarm("ready"), b = alarm("waiting"); b.value = "queued value";
+      p.observe(a, 0); p.observe(b, 0); p.tick(60000); p.tick(70000);
+      QCOMPARE(p.pending(), 1);
+      if (reload) {
+        b.initialized = false; p.reconcile({a, b}); p.observe(a, 70001);
+      } else {
+        b.available = false; b.communicationError = true; p.observe(b, 70001);
+      }
+      NotificationEnvelope first, next;
+      QVERIFY(p.take(first, 70001)); QCOMPARE(first.alarms.size(), 1);
+      QCOMPARE(first.alarms.first().state.pv, a.pv);
+      first.attempts = 1; p.attempted(first, 70001); p.completed(first, true);
+      QCOMPARE(p.pending(), 1); QVERIFY(!p.take(next, 80001));
+      b.initialized = b.available = true; b.communicationError = false;
+      b.value = "new value"; p.observe(b, 80002);
+      QVERIFY(p.take(next, 80002)); QCOMPARE(next.alarms.size(), 1);
+      QCOMPARE(next.alarms.first().state.pv, b.pv);
+      QCOMPARE(next.alarms.first().state.value, QString("queued value"));
+      QVERIFY(next.id != first.id); p.completed(next, true);
+      p.tick(90000); p.tick(100000); QVERIFY(!p.take(next, 100000));
+    }
+  }
+  void mixedBatchRespectsRetryIdentityAndCapacity() {
+    NotificationPolicy p;
+    configure(p);
+    auto b = alarm("waiting");
+    p.observe(alarm("ready"), 0);
+    p.observe(b, 0);
+    p.tick(60000);
+    p.tick(70000);
+    auto connection = [&](bool available, qint64 now) {
+      b.available = available;
+      b.communicationError = !available;
+      p.observe(b, now);
+    };
+    NotificationEnvelope e;
+    connection(false, 70001);
+    QVERIFY(!p.take(e, 70001, 1));
+    QCOMPARE(p.pending(), 1);
+    connection(true, 70002);
+    QVERIFY(p.take(e, 70002, 1));
+    QCOMPARE(e.alarms.size(), 2);
+    const auto id = e.id;
+    e.attempts = 1;
+    p.attempted(e, 70002);
+    e.ready = 100002;
+    p.retry(e);
+    connection(false, 70003);
+    QVERIFY(!p.take(e, 100002));
+    connection(true, 100003);
+    QVERIFY(p.take(e, 100003));
+    QCOMPARE(e.id, id);
+    QCOMPARE(e.alarms.size(), 2);
+  }
+  void newBatchGetsFullCollectionWindow() {
+    NotificationPolicy p;
+    configure(p);
+    p.observe(alarm("first"), 0);
+    p.observe(alarm("next"), 10001);
+    p.tick(60000);
+    p.tick(70000);
+    NotificationEnvelope e;
+    QVERIFY(p.take(e, 70000));
+    QCOMPARE(e.alarms.size(), 1);
+    p.attempted(e, 70000);
+    p.completed(e, true);
+    p.tick(70001); // The next alarm becomes due on the very next pump.
+    QCOMPARE(p.pending(), 0);
+    p.tick(80000);
+    QCOMPARE(p.pending(), 0);
+    p.tick(80001);
+    QVERIFY(p.take(e, 80001));
+    QCOMPARE(e.alarms.first().state.pv, QString("next"));
+  }
   void retryIdentityAndRevalidation() {
     NotificationPolicy p;
     configure(p);
@@ -980,6 +1057,32 @@ private slots:
     QCOMPARE(service.activity.join('\n').count("Submitting:"), 3);
     QCOMPARE(service.policy.pending(), 0);
     QVERIFY(!service.activity.join('\n').contains("mailer-secret"));
+  }
+  void filteredDisconnectPausesLatchedGlobalAlarm() {
+    auto doc = parseConfig("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER -1 10\n");
+    Engine engine(doc, {true});
+    auto n = doc.channels()[0];
+    NotificationPolicy p;
+    configure(p);
+    qint64 now = 0;
+    engine.monotonicNow = [&] { return now; };
+    auto observer = engine.observe([&](const AlarmObservation& o) { p.observe(o.after, now); });
+    engine.event(n, {3, 2, 2, 1, "alarm"});
+    engine.event(n, {0, 0, 2, 1, "normal"});
+    QCOMPARE(engine.state(n).unack, 2);
+    QCOMPARE(engine.state(n).severity, 0);
+    p.tick(60000);
+    p.tick(70000);
+    QCOMPARE(p.pending(), 1);
+    now = 70001;
+    engine.event(n, {22, 4, 0, -1, "0"});
+    QVERIFY(!engine.channelUpdate(n).available);
+    NotificationEnvelope e;
+    QVERIFY(!p.take(e, now));
+    now += 1000;
+    engine.event(n, {0, 0, 2, 1, "normal"});
+    QVERIFY(p.take(e, now));
+    QCOMPARE(e.alarms.first().state.unack, 2);
   }
   void connectionFailureDoesNotResolve_data() {
     QTest::addColumn<int>("status");

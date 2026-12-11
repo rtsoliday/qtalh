@@ -36,6 +36,13 @@ void writeInterruptPipe(int) {
   errno = saved;
 }
 #endif
+bool soundPlaying(const QMediaPlayer* player) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+  return player->playbackState() == QMediaPlayer::PlayingState;
+#else
+  return player->state() == QMediaPlayer::PlayingState;
+#endif
+}
 // Used by both command execution and its tooltip preview.
 QString launchCommand(QString command) {
   if (command.startsWith("MASTER_ONLY")) command = command.mid(11).trimmed();
@@ -640,33 +647,21 @@ Window::Window(Document d, Options o, bool connections)
   beepTimer.setObjectName("alarmBeepTimer");
   beepTimer.setInterval(2000);
   connect(&beepTimer, &QTimer::timeout, this, [this] {
-    // Possible inherited Linux ALH bug, deferred: becoming inaudible prevents
-    // new playback but does not stop an already playing custom sound. Silence,
-    // acknowledgement, or suppression can therefore leave a long clip playing
-    // to completion, as with ALH's background play process. Stop active audio
-    // when it is no longer wanted in a later change; retain behavior for now.
     if (engine->audible()) {
       // A bad custom file or media backend must not silence future alarms.
       // Keep the error diagnostic, but fall back to the ordinary system bell.
       if (options.sound.isEmpty() || !sound || sound->error() != QMediaPlayer::NoError)
         systemBeep();
-      else {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        const bool playing = sound->playbackState() == QMediaPlayer::PlayingState;
-#else
-        const bool playing = sound->state() == QMediaPlayer::PlayingState;
-#endif
-        if (!playing) {
+      else if (!soundPlaying(sound)) {
 #if defined(Q_OS_LINUX) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-          // Qt 5's GStreamer backend can truncate short Ogg sounds when
-          // seeking after EndOfMedia. Reload so every beep plays the full
-          // clip, as ALH's fresh `play` process does.
-          sound->setMedia(sound->media());
+        // Qt 5's GStreamer backend can truncate short Ogg sounds when
+        // seeking after EndOfMedia. Reload so every beep plays the full
+        // clip, as ALH's fresh `play` process does.
+        sound->setMedia(sound->media());
 #else
-          sound->setPosition(0);
+        sound->setPosition(0);
 #endif
-          sound->play();
-        }
+        sound->play();
       }
     }
   });
@@ -761,7 +756,12 @@ void Window::setupEngine() {
   engine = std::make_unique<Engine>(doc, options.engine, ca.get());
   engine->silenceForever = options.silent;
   engine->error = [this](const QString& s) { error(s); };
-  engine->changed = [this] { dirty = true; };
+  engine->changed = [this] {
+    dirty = true;
+    // Stop an active clip as soon as the last audible alarm is silenced,
+    // acknowledged or suppressed, without waiting for the next beep timer.
+    if (sound && soundPlaying(sound) && !engine->audible()) sound->stop();
+  };
   if (!logging) {
     logging = std::make_unique<Logging>(options, doc.root->name);
     logging->error = [this](const QString& s) { error(s); };
@@ -1741,15 +1741,12 @@ void Window::menus() {
       });
     }
     auto beepMenu = setup->addMenu("ALH Beep Severity...");
-    // TODO: Possible inherited ALH bug, deferred: global beep threshold changes
-    // have no operation audit entry, unlike per-node changes in Engine::setBeep.
-    // Raising this threshold can silence alarms without a trace; address later.
     auto beepGroup = new QActionGroup(beepMenu);
     for (int i = 1; i < 5; ++i) {
       auto item = beepMenu->addAction(severityName(i));
       item->setCheckable(true); item->setChecked(doc.beepSeverity == i);
       beepGroup->addAction(item);
-      connect(item, &QAction::triggered, this, [this, i] { doc.beepSeverity = i; refresh(); });
+      connect(item, &QAction::triggered, this, [this, i] { engine->setFacilityBeep(i); refresh(); });
     }
     connect(beepMenu, &QMenu::aboutToShow, this, [this, beepGroup] {
       for (auto action : beepGroup->actions()) action->setChecked(action->text() == severityName(doc.beepSeverity));
@@ -1902,6 +1899,7 @@ void Window::replace(Document d, bool snapshot) {
   groupView->setModel(nullptr);
   if (analytics) analytics->detach();
   if (notifications) notifications->detach();
+  if (sound && soundPlaying(sound)) sound->stop();
   engine.reset();
   ca.reset();
   doc = std::move(d);
@@ -3148,9 +3146,7 @@ void Window::beepSeverity(bool global) {
       if (options.editor) {
         redo.clear(); rememberEdit(undo, writeConfig(doc, ConfigText::Edit)); modified = true;
       }
-      // Global changes retain the deferred audit gap documented at the ALH
-      // Beep Severity menu; per-node changes are audited by Engine::setBeep.
-      if (global) doc.beepSeverity = severity;
+      if (global) engine->setFacilityBeep(severity);
       else engine->setBeep(n, severity);
       refresh();
     });

@@ -112,8 +112,9 @@ threshold. Both thresholds and the silence settings affect whether an alarm
 sounds; changing the threshold does not acknowledge an alarm. Runtime changes
 do not modify the configuration file, but runtime **File → Save As…** writes the
 current thresholds. **View → Runtime Overrides…** lists and restores them.
-Audible alarms repeat at two-second intervals; a custom sound already playing is
-allowed to finish before it is played again.
+With operation logging enabled, QtALH records changes to the facility threshold,
+including a restore. Audible alarms repeat at two-second intervals. A custom
+sound finishes before it repeats and stops immediately when no alarm is audible.
 
 ### Preview guidance and commands
 
@@ -437,7 +438,7 @@ rather than applying them to the INCLUDE's parent group.
 | `$FORCEPV` | `pv mask [force_value [reset_value]]`; default force 1, reset 0. At force, apply the mask; at reset, restore configured channel masks. `NE` or a reset equal to force resets on leaving the force value. Applies to descendant channels for a group. The first value counts as a change, so a Force PV already at its reset value restores the configured masks at startup. In global active mode, a force or reset writes the resulting `T` bit to the IOC's ACKT, even without `-caputackt`: when it differs from the current ACKT, and always before that ACKT has been read. Removing Disable or NoAck can also acknowledge cleared transients (ACKS and `$ACKPV`). |
 | `$FORCEPV_CALC` | EPICS CALC expression required when the FORCEPV name is `CALC`. |
 | `$FORCEPV_CALC_A` through `$FORCEPV_CALC_L` | Numeric constants or PV inputs for CALC, twelve as in EPICS. Legacy ALH reads only A through F, and its calculation reads undefined values for G through L, so loading and `--validate` warn when G through L are used. An input is a constant only when the whole token is a number (`0`, `-2`, `2e0`); other tokens, including names beginning with a digit such as `1ID:gate`, are PVs. ALH used a token's leading number instead (see the [compatibility inventory](qtalh-compatibility.md)). Unspecified inputs default to zero; all named PV inputs must become available before evaluation. |
-| `$SEVRCOMMAND` | `UP_severity command` or `DOWN_severity command`, matching direction and destination severity; `ANY` matches any change in that direction, `UP_ALARM` matches leaving NO_ALARM. Channel startup is evaluated from ERROR, matching ALH. Repeat to add commands. |
+| `$SEVRCOMMAND` | `UP_severity command` or `DOWN_severity command`, matching direction and destination severity; `ANY` matches any change in that direction, `UP_ALARM` matches leaving NO_ALARM. QtALH warns on load and during `--validate` that `DOWN_ALARM` never runs. Use `DOWN_NO_ALARM` when an alarm clears or `DOWN_ANY` for any decrease. Channel startup is evaluated from ERROR, matching ALH. Repeat to add commands. |
 | `$STATCOMMAND` | `status command`; channel only, runs when entering that status. Repeat to add commands. Status names follow EPICS alarm names and the additional connection/access states in `qtalh/core/model.cc`. |
 | `$ALARMCOUNTFILTER` | `count seconds`; channel only. Omitted count and seconds each default to 1. Legacy alarm count/time filtering: count -1 delays alarm onset, 0 also holds clearing transitions, positive counts track repeated alarm edges within the interval. Zero seconds disables filtering. Accepted count range: -1 through 1,000,000; seconds must be a nonnegative integer. |
 | `$NOTIFY_EMAIL` | `name recipient[,recipient...] [from=address] [program=path]`; a notification destination for the whole file. Without `from=` the sender is `qtalh@` and the host name; without `program=`, the local `sendmail`. QtALH only; see [notifications](site/operate/notifications.md#define-notifications-in-the-configuration-file). |

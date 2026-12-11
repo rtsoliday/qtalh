@@ -2160,6 +2160,21 @@ private slots:
     QCOMPARE(pv.writes.size(), 2); // Delayed heartbeat skips catch-up bursts.
     QCOMPARE(e.channelUpdate(filtered).observedAt, wall);
   }
+  void filterCountsEdgeAtClockOrigin() {
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER 1 1\n");
+    Engine e(d);
+    auto n = d.channels()[0];
+    qint64 elapsed = 0;
+    e.monotonicNow = [&] { return elapsed; };
+    e.event(n, {});
+    e.event(n, {3, 2, 0, 1, "first"});
+    QCOMPARE(e.state(n).severity, 0);
+    elapsed = 100;
+    e.event(n, {});
+    elapsed = 200;
+    e.event(n, {3, 2, 0, 1, "second"});
+    QCOMPARE(e.state(n).severity, 2);
+  }
   void filterEdgesUseMonotonicTime() {
     auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER 1 1\n");
     Engine e(d); auto n = d.channels()[0]; qint64 wall = 1700000000000LL, elapsed = 1000;
@@ -3719,6 +3734,41 @@ $GUIDANCE https://example.invalid/guide
     QCOMPARE(e.state(n).unack, 2); // Restore the cached alarm on Add, as ALH does.
     e.event(n, {3, 2, 2, 1, "2"});
     QCOMPARE(e.state(d.root.get()).unack, 2);
+  }
+  void startupForceStillPublishesGroupSeverity() {
+    for (const auto* mask : {"C", "D"}) for (bool hasSibling : {false, true}) {
+      auto d = parseConfig(QString("GROUP NULL root\n$SEVRPV root-output\n"
+          "GROUP root branch\n$SEVRPV branch-output\n"
+          "CHANNEL branch masked\n$FORCEPV CALC %1 1 0\n$FORCEPV_CALC 1\n").arg(mask) +
+          (hasSibling ? "CHANNEL branch missing\n" : ""));
+      FakePv pv; Engine engine(d, {true}, &pv); engine.start();
+      auto outputs = [&] {
+        QMap<QString, double> result;
+        for (const auto& write : pv.writes)
+          if (write.kind == WriteKind::Severity) result[write.name] = write.value;
+        return result;
+      };
+      if (hasSibling) {
+        QVERIFY(outputs().isEmpty());
+        engine.event(d.channels().last(), {ALARM_NSTATUS, 4, 0, -1, "0"});
+      }
+      const auto writes = outputs();
+      QCOMPARE(writes.size(), 2);
+      for (const auto value : writes) QCOMPARE(value, hasSibling ? 4.0 : 0.0);
+      pv.writes.clear();
+      if (hasSibling) engine.event(d.channels().last(), {ALARM_NSTATUS, 4, 0, -1, "0"});
+      engine.start(); QVERIFY(outputs().isEmpty());
+    }
+  }
+  void ignoredDownAlarmIsDiagnosed() {
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n"
+                         "$SEVRCOMMAND DOWN_ALARM pretend-clear\n"
+                         "$SEVRCOMMAND DOWN_NO_ALARM clear\n");
+    QCOMPARE(d.warnings.size(), 1); QVERIFY(d.warnings.first().contains("DOWN_NO_ALARM"));
+    Engine engine(d); QStringList commands;
+    engine.command = [&](QString s) { commands << s; };
+    engine.event(d.channels().first(), {});
+    QCOMPARE(commands, QStringList{"clear"});
   }
   void initialGroupError_data() {
     QTest::addColumn<bool>("global");

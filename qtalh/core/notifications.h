@@ -68,7 +68,7 @@ public:
   void observe(const ChannelUpdate&, qint64 monotonicNow);
   void reconcile(const QVector<ChannelUpdate>&); // Successful reload, await fresh observations.
   void tick(qint64 monotonicNow, int queueLimit = 1000);
-  bool take(NotificationEnvelope&, qint64 monotonicNow);
+  bool take(NotificationEnvelope&, qint64 monotonicNow, int queueLimit = 1000);
   bool revalidate(NotificationEnvelope&);
   void attempted(const NotificationEnvelope&, qint64 monotonicNow);
   void completed(const NotificationEnvelope&, bool accepted);
