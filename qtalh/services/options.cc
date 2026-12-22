@@ -182,8 +182,8 @@ QString usage() {
   return R"(Usage: qtalh [OPTIONS] [configfile]
   -c                 Alarm Configuration Tool
   -global            Use IOC ACKS/ACKT fields
-  -S                 Passive mode (no CA or pvAccess writes, no operator
-                     acknowledgement)
+  -S                 Passive mode (no CA or pvAccess writes, operator
+                     acknowledgement or automatic severity/status commands)
   -D                 Disable alarm and operation log writing
   -caputackt         Write each record's configured ACKT once, when it first
                      becomes writable after startup or reload (global, active)

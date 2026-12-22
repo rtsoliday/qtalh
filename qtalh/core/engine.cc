@@ -53,6 +53,7 @@ Engine::Engine(Document& d, EngineOptions o, PvService* p) : options(o), documen
   for (auto n : d.nodes()) {
     State s;
     s.mask = n->mask;
+    s.ackAfterTimer = n->mask[Ack];
     s.severity = n->group || s.mask[Cancel] || s.mask[Disable] ? 0 : 4;
     s.beepThreshold = severityValue(n->option("BEEPSEVR", "MINOR"));
     s.pending.severity = ErrorSeverity; // ALH count filter's initial input baseline.
@@ -328,8 +329,14 @@ void Engine::logOperation(Node* n, const QString& s, OperationKind kind) {
   if (changed)
     changed();
 }
+void Engine::publishSeverity(Node* n, int severity) {
+  if (!options.global || options.passive || !pv) return;
+  const auto name = n->option("SEVRPV");
+  if (!name.isEmpty() && name != "-")
+    pv->put(name, severity, WriteKind::Severity);
+}
 void Engine::severityCommands(Node* n, int prev, int current) {
-  if (current == prev)
+  if (options.passive || current == prev)
     return;
   for (auto d : n->directives)
     if (d.key == "SEVRCOMMAND") {
@@ -479,27 +486,21 @@ void Engine::process(Node* n, Event e, qint64 time, int monitorSeverity) {
     addHistory(n, time);
     // ALH dispatches startup channel commands from its initial ERROR severity.
     severityCommands(n, before.severity, s.severity);
-    if (s.status != before.status)
+    if (!options.passive && s.status != before.status)
       for (auto d : n->directives)
         if (d.key == "STATCOMMAND") {
           auto f = fields(d.value);
           if (!f.isEmpty() && f[0] == statusName(s.status) && command)
             command(d.value.mid(f[0].size()).trimmed());
         }
-    if ((first || s.severity != before.severity) && options.global && !options.passive && pv) {
-      auto name = n->option("SEVRPV");
-      if (!name.isEmpty() && name != "-")
-        pv->put(name, s.severity, WriteKind::Severity);
-    }
     if (!s.mask[Ack] && !options.global && (s.severity >= s.unack || s.mask[AckT]))
       s.unack = s.severity;
-  } else if (!s.mask[Disable] && before.deferredSeverityPv && options.global && !options.passive && pv) {
-    auto name = n->option("SEVRPV");
-    if (!name.isEmpty() && name != "-")
-      pv->put(name, s.severity, WriteKind::Severity);
   }
+  if (!s.mask[Disable] && (first || s.severity != before.severity || before.deferredSeverityPv))
+    publishSeverity(n, s.severity);
+  // During a filtered recovery, the held ERROR is not a second outage.
   if (!transition && !s.mask[Disable] && before.awaitingObservation && !s.mask[Ack] &&
-      !options.global && (s.severity >= s.unack || s.mask[AckT]))
+      !options.global && s.observedSeverity == s.severity && (s.severity >= s.unack || s.mask[AckT]))
     s.unack = s.severity;
   auto cause = ObservationCause::Processed;
   // A recovery filter may retain the alarm severity after the IOC has cleared.
@@ -569,11 +570,15 @@ void Engine::event(Node* n, Event e) {
     else {
       // Keep ALH's suppression of unregistered transient ACKS, but do not
       // discard a fresh value or leave observation coverage in an outage.
-      // This refresh has no alarm, acknowledgement, command or output effects.
+      // A normal observation still completes a deferred Enable output.
       State before = s;
       s.value = e.value;
       s.observedSeverity = e.severity;
       s.awaitingObservation = s.errorLogged = false;
+      if (s.deferredSeverityPv && !s.mask[Disable]) {
+        s.deferredSeverityPv = false;
+        publishSeverity(n, 0);
+      }
       if (before.errorLogged && !s.mask[Log] && alarmLog)
         alarmLog(n, s, time);
       publish(n, before, ObservationCause::Processed);
@@ -631,7 +636,9 @@ void Engine::acknowledge(Node* n) {
       error("You can't acknowledge alarms in passive mode.");
     return;
   }
-  if (!state(n).unack) return;
+  // Individual actions require a visible latch. A group action retains
+  // ALH's traversal of masked siblings within an outstanding group.
+  if (!presentation(n).unack) return;
   const auto summary = QString(options.global ? "Global" : "Local") + " Ack " +
       (n->group ? "Group" : "Channel") + " (" + severityName(state(n).unack) + ") " +
       severityName(state(n).severity).leftJustified(16, ' ');
@@ -664,6 +671,7 @@ void Engine::acknowledge(Node* n) {
         // Communication errors belong to this runtime, not the IOC/ACKPV.
         propagate(c, old, ObservationCause::LocalAcknowledgement);
         logOperation(c, "Local acknowledgement of communication error");
+        return; // A recovered IOC alarm requires its own acknowledgement.
       }
       if (s.observedSeverity == ErrorSeverity || !s.iocUnack) return;
       // Fix an ALH bug: ackChan emitted a success record and wrote ACKPV even
@@ -768,6 +776,10 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
     }
     State old = s;
     Mask mask = requested;
+    if (automatic) {
+      s.ackAfterTimer = mask[Ack];
+      if (s.timedNoAck) mask[Ack] = true;
+    }
     bool awaitingEvent = false;
     // A newer eligible mask request supersedes the PV's older automatic write,
     // including requests through another row, no-ops and failed manual writes.
@@ -1002,11 +1014,14 @@ void Engine::modifyMask(Node* n, int bit, int choice) {
 void Engine::cancelNoAckTimer(Node* n) {
   const bool active = states[n].noAckUntil != 0;
   states[n].noAckUntil = 0;
+  states[n].timedNoAck = false;
+  states[n].ackAfterTimer = n->mask[Ack];
   if (active && changed) changed();
   for (auto& child : n->children)
     cancelNoAckTimer(child.get());
 }
 void Engine::noAck(Node* n, bool enabled) {
+  const bool endingTimer = !enabled && states[n].noAckUntil;
   std::function<void(Node*)> apply = [&](Node* c) {
     if (enabled)
       states[c].noAckUntil = 0;
@@ -1019,8 +1034,13 @@ void Engine::noAck(Node* n, bool enabled) {
       for (auto& child : c->children)
         if (child->group) apply(child.get());
     } else {
-      auto m = states[c].mask;
-      m[Ack] = enabled ? true : c->mask[Ack];
+      auto& s = states[c];
+      auto m = s.mask;
+      // A manual override may have withdrawn just this channel from a
+      // group timer. Its new setting must survive the parent's expiry.
+      if (endingTimer && c != n && !s.timedNoAck) return;
+      m[Ack] = enabled || (s.timedNoAck ? s.ackAfterTimer : c->mask[Ack]);
+      s.timedNoAck = enabled;
       applyMask(c, m, false, nullptr, false);
       logOperation(c, "Group Mask ID --- " + c->name, OperationKind::MaskChannel);
     }
@@ -1033,6 +1053,8 @@ void Engine::noAck(Node* n, bool enabled) {
                           : "Reset Ack mask and cancel NoAck one hour timer");
 }
 void Engine::forceValue(Node* n, double value, bool received) {
+  // Match event() when the UI tick is late, including an equal deadline.
+  processDeadlines(now(), monotonicNow());
   received |= std::isfinite(value);
   // Keep a valid result for settings-only edits without re-running a stateful
   // CALC. Outages invalidate replay, but retain forceCurrent for NE edge history.
@@ -1313,14 +1335,17 @@ ChannelUpdate Engine::snapshot(const SnapshotMetadata& metadata, const State& s,
   u.observedAt = observedAt;
   return u;
 }
-void Engine::restoreLocalAcknowledgements(const QHash<QString, int>& saved) {
-  if (options.global || saved.isEmpty()) return;
+int Engine::restoreLocalAcknowledgements(const QHash<QString, int>& saved) {
+  if (options.global || saved.isEmpty()) return 0;
+  int restored = 0;
   QHash<QString, int> counts;
   for (auto n : document.channels()) ++counts[identity(n)];
   for (auto n : document.channels()) {
     auto& s = states[n]; const auto key = identity(n);
-    if (counts[key] == 1 && saved.contains(key) && !s.mask[Ack] && !s.mask[Disable] && !s.mask[Cancel])
+    if (counts[key] == 1 && saved.contains(key) && !s.mask[Ack] && !s.mask[Disable] && !s.mask[Cancel]) {
       s.unack = qBound(0, saved[key], 4);
+      ++restored;
+    }
   }
   for (auto n : document.nodes()) if (n->group) states[n].unackCounts.fill(0);
   for (auto n : document.channels()) {
@@ -1329,6 +1354,7 @@ void Engine::restoreLocalAcknowledgements(const QHash<QString, int>& saved) {
   }
   for (auto n : document.nodes()) if (n->group) states[n].unack = highest(states[n].unackCounts);
   rebuildBeep(); rebuildPresentation();
+  return restored;
 }
 QString Engine::channelPath(const Node* n) {
   QStringList parts;
@@ -1439,7 +1465,8 @@ void Engine::restoreShelves(const QVector<ShelfSnapshot>& saved) {
     auto& s = states[n];
     State before = s;
     s.shelf = entry.shelf;
-    if (!options.global && !s.mask[Ack] && !s.mask[Disable]) s.unack = entry.localUnack;
+    if (!options.global && !s.mask[Ack] && !s.mask[Disable] && !s.mask[Cancel])
+      s.unack = entry.localUnack;
     updatePresentation(n, before, false);
     if (s.shelf.until <= now()) clearShelf(n, "Shelf expired during reload");
     else noteShelfDeadline(s.shelf.until);

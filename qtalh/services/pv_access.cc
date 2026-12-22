@@ -746,7 +746,7 @@ bool PvAccess::put(const QString& rawName, double v, WriteKind kind) {
   if (options.passive)
     return false;
   if (kind == WriteKind::Severity)
-    pendingSeverity[n] = v;
+    desiredSeverity[n] = pendingSeverity[n] = v;
   for (auto c : channelsByName.value(n)) {
     if (c->cancelled || !c->connected)
       continue;
@@ -876,6 +876,7 @@ void PvAccess::clear() {
   channelsById.clear();
   channelsByName.clear();
   channels.clear();
+  desiredSeverity.clear();
   pendingSeverity.clear();
   writeUnavailable.clear();
   changedRecords.clear();
@@ -1022,6 +1023,8 @@ void PvAccess::connected(Channel* c) {
 void PvAccess::disconnected(Channel* c) {
   QPointer<PvAccess> self(this);
   debugLog(options.debug, "PVA", c->name + " disconnected");
+  if (c->connected && c->prepared && desiredSeverity.contains(c->name))
+    pendingSeverity.insert(c->name, desiredSeverity.value(c->name));
   c->connected = false;
   c->haveLast = false;
   c->ops->stopPut();

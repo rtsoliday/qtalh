@@ -108,7 +108,7 @@ public:
     for (auto n : doc.nodes())
       n->directives.squeeze();
   }
-  void validate() const {
+  void validate() {
     if (!doc.root)
       throw ParseError("Configuration has no root group");
     // Destinations and subscriptions may appear in any order; check their references.
@@ -117,10 +117,21 @@ public:
     } catch (const std::exception& e) {
       throw ParseError(QString("Notification directives: ") + QString::fromUtf8(e.what()));
     }
-    for (auto n : doc.nodes())
-      if (words(n->option("FORCEPV")).value(0) == "CALC" &&
-          n->option("FORCEPV_CALC").trimmed().isEmpty())
+    // Check the expanded tree, including groups attached through INCLUDE.
+    for (auto n : doc.nodes()) {
+      const auto rule = words(n->option("FORCEPV"));
+      if (rule.isEmpty()) continue;
+      if (rule[0] == "CALC" && n->option("FORCEPV_CALC").trimmed().isEmpty())
         throw ParseError("FORCEPV CALC requires a FORCEPV_CALC expression for " + n->name);
+      for (auto parent = n->parent; parent; parent = parent->parent) {
+        const auto ancestor = parent->option("FORCEPV");
+        if (ancestor.isEmpty()) continue;
+        doc.warnings << QString("Overlapping $FORCEPV on %1 (%2) and ancestor %3 (%4). "
+                                "The last force or reset to act replaces the whole mask. "
+                                "Arrival order can change which alarms are suppressed.")
+                            .arg(n->name, rule.join(' '), parent->name, ancestor);
+      }
+    }
   }
   // Reads one file's text and returns the number of groups and channels it
   // declared, including those of its INCLUDE files. `include` is the file's
@@ -531,6 +542,15 @@ public:
         }
         if (name == "BEEPSEVR")
           severity(value);
+        auto warnForce = [&](const QString& message) {
+          doc.warnings << (file.isEmpty() ? QString() : file + ": ") +
+              QString("Line %1: $%2 on %3 %4").arg(i + 1).arg(name, current->name, message);
+        };
+        if (forceCalcInput(name)) {
+          bool numeric = false;
+          if (value.toDouble(&numeric) == 0 && numeric)
+            warnForce("uses a constant zero. Legacy ALH can interpret this as a PV name.");
+        }
         if (name == "FORCEPV") {
           // alConfig.c reads the numeric tail with sscanf: a failed force
           // conversion leaves force=1/reset=0 and stops reading; an invalid
@@ -565,6 +585,16 @@ public:
           value = args[0] + " " + Mask::parse(args.value(1)).text() + " " +
                   QString::number(forced, 'g', QLocale::FloatingPointShortest) + " " +
                   (ne ? QString("NE") : QString::number(reset, 'g', QLocale::FloatingPointShortest));
+          static const QRegularExpression invalidMask("[^-CDATL]");
+          bool validForce = true, validReset = true;
+          if (args.size() > 2 && !args[2].startsWith('#')) args[2].toDouble(&validForce);
+          if (args.size() > 3 && !args[3].startsWith('#') && !ne) args[3].toDouble(&validReset);
+          if (invalidMask.match(args.value(1)).hasMatch() || !validForce || !validReset)
+            warnForce("has an unexpected mask or numeric field. Parsed as " + value);
+          if (!current->option(name).isEmpty())
+            warnForce("is a duplicate. The first directive wins (" + current->option(name) + ").");
+          else if (args[0] == "CALC" && forced == 0)
+            warnForce("applies the force on an initial calculated zero. Legacy ALH can skip this first result.");
         }
         if (name == "FORCEPV_CALC") {
           auto valid = [](const QString& expression) {

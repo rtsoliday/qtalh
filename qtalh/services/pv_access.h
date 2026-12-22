@@ -117,7 +117,8 @@ private:
   QHash<quint64, Channel*> channelsById;
   QHash<QString, QVector<Channel*>> channelsByName;
   QHash<QString, Record> records; // Keyed by the full "pva://" name.
-  QHash<QString, double> pendingSeverity;
+  // Latest value per output, including successful writes lost on IOC restart.
+  QHash<QString, double> desiredSeverity, pendingSeverity;
   QSet<QString> writeUnavailable; // Reported once until connected or a write completes.
   QSet<QString> changedRecords;
   std::vector<std::unique_ptr<Read>> reads;

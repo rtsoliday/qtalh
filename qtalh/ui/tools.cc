@@ -433,13 +433,30 @@ void Window::showActiveAlarms() {
                 "active-alarms");
   auto updateButtons = [=] {
     bool unack = false;
-    for (auto n : selectedNodes(table, false)) unack |= engine->state(n).unack != 0;
+    for (auto n : selectedNodes(table, false)) unack |= engine->presentation(n).unack != 0;
     acknowledge->setEnabled(unack && !options.engine.passive);
     const auto nodes = selectedNodes(table);
     for (auto button : {guidanceButton, details, showButton}) button->setEnabled(nodes.size() == 1);
   };
   connect(table->selectionModel(), &QItemSelectionModel::selectionChanged, dialog, updateButtons);
   connect(proxy, &QAbstractItemModel::dataChanged, dialog, updateButtons);
+  // A bulk reset invalidates even persistent indexes. Snapshot identities
+  // before the reset and select only the rows still visible through the proxy.
+  auto selected = std::make_shared<QSet<Node*>>();
+  connect(proxy, &QAbstractItemModel::modelAboutToBeReset, dialog, [=] {
+    for (auto n : selectedNodes(table, false)) selected->insert(n);
+  });
+  connect(proxy, &QAbstractItemModel::modelReset, dialog, [=] {
+    QItemSelection restored;
+    for (int row = 0; !selected->isEmpty() && row < proxy->rowCount(); ++row) {
+      const auto index = proxy->index(row, 0);
+      if (selected->remove(nodeOf(index.data(Qt::UserRole))))
+        restored.select(index, proxy->index(row, proxy->columnCount() - 1));
+    }
+    selected->clear();
+    table->selectionModel()->select(restored, QItemSelectionModel::ClearAndSelect);
+    updateButtons();
+  });
   connect(filter, &QLineEdit::textChanged, proxy, &QSortFilterProxyModel::setFilterFixedString);
   connect(unackOnly, &QCheckBox::toggled, dialog, [proxy](bool on) {
     proxy->setUnacknowledgedOnly(on);

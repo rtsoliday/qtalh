@@ -17,6 +17,34 @@ struct ChannelAccessTestAccess {
   static int channelCount(const ChannelAccess& ca) { return int(ca.channels.size()); }
   static bool flushPending(const ChannelAccess& ca) { return ca.flushPending; }
   static void stopPollingTimer(ChannelAccess& ca) { ca.timer.stop(); }
+  static bool independentRead(const ChannelAccess& ca, const QString& name) {
+    if (ca.reads.empty()) return false;
+    const auto id = ca.reads.back()->items.front()->id;
+    for (auto c : ca.channelsByName.value(name))
+      if (c->alarm && c->id) return id && id != c->id;
+    return false;
+  }
+  static bool awaitReadChannel(ChannelAccess& ca) {
+    // Pump CA without dispatching the queued connection to the Qt adapter.
+    // The test controls precisely when the adapter submits the get.
+    const auto id = ca.reads.back()->items.front()->id;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    while (ca_state(id) != cs_conn && elapsed.elapsed() < 3000) {
+      ca_poll();
+      QThread::msleep(2);
+    }
+    return ca_state(id) == cs_conn;
+  }
+  static bool submitRead(ChannelAccess& ca, bool expire) {
+    ca.dispatch();
+    const auto& read = *ca.reads.back();
+    if (!read.items.front()->requested || !read.pending) return false;
+    // CA callbacks are non-preemptive. Run the actual timeout handler before
+    // the next poll can deliver the reply, independent of network latency.
+    if (expire) ca.finishRead(read.id);
+    return true;
+  }
   static bool injectAlarmData(ChannelAccess& ca, const QString& name) {
     for (auto c : ca.channelsByName.value(name))
       if (c->alarm && !c->cancelled) {
@@ -125,6 +153,39 @@ private slots:
     startIoc();
   }
 
+  void readStringsTimeoutKeepsMonitor() {
+    ChannelAccess ca;
+    const auto name = prefix + "alarm";
+    ChannelAccess driver;
+    driver.prepare(name);
+    int observed = -1;
+    ca.monitor(name, [&](Event event) { observed = event.severity; });
+    QTRY_VERIFY(observed == 0 && driver.canWrite(name));
+    int replies = 0;
+    for (int i = 1; i <= 3; ++i) {
+      ca.readStrings({name}, [&](QHash<QString, QString> result) {
+        ++replies;
+        QVERIFY(result.isEmpty());
+      }, 100);
+      QVERIFY(ChannelAccessTestAccess::independentRead(ca, name));
+      QVERIFY(ChannelAccessTestAccess::awaitReadChannel(ca));
+      QVERIFY(ChannelAccessTestAccess::submitRead(ca, true));
+      QCOMPARE(replies, i);
+      const int value = i == 1 ? 15 : i == 2 ? 6 : 0;
+      QVERIFY(driver.put(name, value));
+      QTRY_COMPARE(observed, 3 - i);
+    }
+    ca.readStrings({name}, [&](QHash<QString, QString>) { ++replies; }, 100);
+    QVERIFY(ChannelAccessTestAccess::awaitReadChannel(ca));
+    QVERIFY(ChannelAccessTestAccess::submitRead(ca, false));
+    ca.clear();
+    observed = -1;
+    ca.monitor(name, [&](Event event) { observed = event.severity; });
+    QTRY_COMPARE(observed, 0);
+    QVERIFY(driver.put(name, 2, WriteKind::Acknowledge));
+    QTest::qWait(150);
+    QCOMPARE(replies, 3);
+  }
   void readStringsForAlarmLimits() {
     ChannelAccess ca;
     QHash<QString, QString> values;
@@ -490,18 +551,29 @@ private slots:
     ChannelAccess observer;
     int status = -1;
     double value = -9;
-    observer.monitor(name, [&](Event event) {
-      status = event.severity;
-      value = event.value.toDouble();
-    });
+    observer.monitor(name, [&](Event event) { status = event.severity; });
+    observer.number(name, [&](double v) { value = v; });
     QTRY_COMPARE(value, 2.0);
+    // A second output has no new source transition during the restart.
+    const auto stable = prefix + "force";
+    ca.prepare(stable);
+    double stableValue = -9;
+    observer.number(stable, [&](double v) { stableValue = v; });
+    QTRY_VERIFY(ca.canWrite(stable));
+    QVERIFY(ca.put(stable, 1, WriteKind::Severity));
+    QVERIFY(ca.put(stable, 2, WriteKind::Severity));
+    QTRY_COMPARE(stableValue, 2.0);
     ioc.kill();
     QVERIFY(ioc.waitForFinished());
     QTRY_COMPARE_WITH_TIMEOUT(status, 4, 15000);
     QVERIFY(!ca.put(name, 3, WriteKind::Severity));
     QVERIFY(!ca.put(name, -1, WriteKind::Severity));
+    stableValue = -9;
     startIoc();
     QTRY_COMPARE_WITH_TIMEOUT(value, -1.0, 20000);
+    QTRY_COMPARE_WITH_TIMEOUT(stableValue, 2.0, 20000);
+    QVERIFY(ca.put(stable, 0));
+    QTRY_COMPARE(stableValue, 0.0);
     // Clearing the service discards pending outputs from the old document.
     auto fresh = prefix + "heartbeat";
     QVERIFY(!ca.put(fresh, 9, WriteKind::Severity));

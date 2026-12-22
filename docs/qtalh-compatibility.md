@@ -32,7 +32,9 @@ in `alh/`; all Qt runtime changes are under `qtalh/`.
 The heartbeat argument order is `$HEARTBEATPV PV interval value`, as read by
 `alConfig.c`, with defaults of one second and value one. Local mode does not
 write heartbeat/severity/ack PVs. Global passive mode also suppresses these
-writes. `-D` suppresses file logging only; helper queues retain legacy behavior.
+writes. In both modes `-S` suppresses automatic severity and status commands,
+including commands on groups and cached alarms. `-D` suppresses file logging
+only. Helper queues retain legacy behavior.
 Numeric CALC inputs wait for all named PV inputs; constants can evaluate without
 subscriptions. Cancelled subscriptions retain their owner identity so one row
 cannot cancel another row using the same PV.
@@ -156,9 +158,10 @@ commands on `READ` and `WRITE` status instead. Use the uppercase severity and
 status names in configurations shared with ALH. A `READ` command also runs on a failed
 Channel Access alarm read (see Communication errors); ALH runs no command for it.
 
-Failed severity-output writes retain only the latest requested value for each PV.
-They retry when the PV connects or regains write access, and are discarded when
-the service is cleared for a reload or close. Ordinary value writes, heartbeat
+QtALH retains the latest requested severity per output PV, even after a successful
+write. It republishes the value after reconnection so an independent output IOC
+restart does not leave an unchanged alarm showing normal. Failed writes also
+retry when write access returns. Reload and close clear the retained values. Ordinary value writes, heartbeat
 writes, and acknowledgements are not queued for later replay. A Channel Access
 output that is not connected or not writable produces one "PV not connected or
 not writable" diagnostic per outage, not one per write attempt; the outage ends

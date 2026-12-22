@@ -84,11 +84,13 @@ This also applies when an alarm clears while a filter is active.
 It names the selected group or channel and, for a group, shows how many channels
 are affected. Turning on **NoAck For One Hour** removes the acknowledgement
 requirement from the selected channel, or from every channel in the selected
-group, and starts a one-hour timer. Turning it off, or the timer expiring,
-returns each affected channel's NoAck setting to its configured value; other
-runtime mask changes remain. In global active mode (`-global` without `-S`),
-this also acknowledges an alarm that cleared meanwhile: QtALH writes the IOC
-ACKS and any `$ACKPV`. The toggle applies at once, and the dialog
+group, and starts a one-hour timer. Automatic forces and resets leave this
+suspension in effect. When the timer ends, each channel returns to the NoAck bit
+from the last automatic force or reset, or its configured setting if there was
+none. A manual NoAck change on one channel takes it out of the group timer.
+Other mask changes remain. In global active mode (`-global` without `-S`),
+removing NoAck from an enabled channel also acknowledges an alarm that cleared
+meanwhile. QtALH writes the IOC ACKS and any `$ACKPV`. The toggle applies at once, and the dialog
 follows the selection. The runtime starts with the facility selected, so
 turning the toggle on before you select another row affects every channel.
 The mask summary shows `H` while the timer runs; clear the toggle, or restore
@@ -207,7 +209,7 @@ INCLUDE paths retain their separate configuration-directory rule.
 | --- | --- |
 | `-c` | Configuration editor; otherwise runtime monitoring. |
 | `-global` | Use IOC ACKS/ACKT fields for global acknowledgement. Default: local acknowledgement. |
-| `-S` | Passive mode: suppress CA and pvAccess writes and operator acknowledgement. |
+| `-S` | Passive mode suppresses CA and pvAccess writes, operator acknowledgement and automatic severity and status commands. |
 | `-caputackt` | In global active mode, write each record's configured transient acknowledgement (ACKT) setting once, when a configured channel first becomes writable after startup or reload. This includes an IOC that connects, or grants write access, later. Force PVs can also write ACKT without it; see `$FORCEPV`. |
 | `-D` | Disable alarm and operation **file** logging. Does not disable CA writes or configured helper queues. |
 | `-s` | Start with Silence Forever enabled, so the status area (and, without `-maskcolor`, the alarm panes) starts blue; it can be changed in Setup. |
@@ -245,8 +247,18 @@ INCLUDE paths retain their separate configuration-directory rule.
 
 Local mode keeps acknowledgements in this runtime. Global active mode can write
 ACKS/ACKT and configured acknowledgement, severity, and heartbeat PVs. Passive
-mode still monitors alarms and can log them. It does not disable configured
-shell commands; `-D` and `-s` also leave command execution enabled.
+mode still monitors alarms and can log them. It suppresses $SEVRCOMMAND and
+$STATCOMMAND, including group commands and commands triggered by enabling a
+channel. Disabling logging or sound alone leaves those commands enabled.
+
+For a parallel comparison, use separate logs and leave notifications, printer
+and database queues, broadcasts and master locking off. Avoid manually starting
+related processes. These functions remain independent of passive mode.
+
+On Linux with Qt 5, a sound player that stalls during startup gets one retry
+with a private GStreamer registry for common audio formats. An explicitly
+configured plugin list takes precedence. Test the selected file and the system
+bell on each console.
 
 EPICS Base reads the standard `EPICS_CA_*` environment variables.
 `QT_QPA_PLATFORM` selects Qt's display backend; `QT_PLUGIN_PATH` can locate
@@ -451,6 +463,15 @@ rather than applying them to the INCLUDE's parent group.
 | `$NOTIFY_WEBHOOK` | `name https-url\|env:VARIABLE [bearer=env:VARIABLE]`; a webhook destination for the whole file. QtALH only. |
 | `$NOTIFY` | `severity [delay:]destination[,destination...] [delay:destination...] [pv=wildcard] [cooldown=seconds] [resolution] [name=text]`; a subscription for the node and everything beneath it. The first stage defaults to no delay; each later stage needs a delay in seconds, increasing. QtALH only. |
 
+Before migrating a file, run `qtalh --validate`. An overlapping group and
+descendant `$FORCEPV` can give different results depending on input order.
+The last force or reset that acts replaces the mask. An unchanged sample
+does not reapply a rule. Review both orders with the equipment owner.
+The validator also flags duplicate rules, unexpected mask or numeric fields,
+and zero values that can behave differently at startup. QtALH uses numeric
+zero as a constant and acts on the first calculated zero. Legacy ALH can
+look for a PV named `0` or skip the first zero result.
+
 Fixed-argument directives accept trailing comments beginning with a
 whitespace-separated `#`, for example `$SEVRPV output # severity mirror`.
 Hashes within PV names remain part of the name. Commands, aliases, and guidance
@@ -496,6 +517,10 @@ completes. After startup, a reload or File > Open, a `$SEVRPV` update made
 before its output has connected is written when the output connects with write
 access. It is reported if the output is still unconnected one second after the
 last first connection of any PV, or when it connects without write access.
+After an output IOC reconnects, QtALH republishes the latest requested
+`$SEVRPV` value even if the input never changed. A shared output receives
+the last requested value across its users. Reload and close discard stored
+output values. This replay excludes acknowledgements and heartbeat writes.
 A failed Channel Access alarm read displays `READ / ERROR` and marks the
 observation unavailable until a fresh valid alarm sample arrives. Like a
 disconnection, it is logged and runs ERROR severity commands; it also runs a
@@ -505,7 +530,9 @@ If connection or access loss is already known, its more specific ERROR status
 is retained.
 In global mode, communication failures have a separate local ERROR acknowledgement.
 They remain audible and visible in the unacknowledged filter. Acknowledging that
-error does not write to the IOC or ACKPV; any outstanding IOC alarm remains pending.
+error clears only the local E. Acknowledge the remaining IOC alarm separately.
+An individual row with a blank Ack cell is skipped even in a mixed selection.
+Group acknowledgement retains its separate rules for masked children.
 The error latch survives recovery when transient acknowledgement is enabled, or
 clears on recovery with NoAckT. An IOC acknowledgement that cannot be sent (the PV
 is disconnected or not writable, or Channel Access refuses the request) is logged as
@@ -609,7 +636,7 @@ are reported when the server rejects them. Heartbeat and output writes continue
 during a rejection, but a repeated identical failure is reported once until a
 write succeeds or the PV reconnects.
 
-QtALH buffers at most 4,096 pvAccess updates (or 4 MiB) that it has not yet
+QtALH buffers at most 16,384 pvAccess updates (or 16 MiB) that it has not yet
 processed. If that buffer overflows, for example when many `pva://` PVs update
 quickly while the window is busy, QtALH reports `PVA update buffer overflow:
 observations lost` and reconnects every `pva://` PV to obtain its current state.
@@ -711,6 +738,14 @@ installs its handlers. Messages are polled every two seconds, and senders hold d
 for 60 seconds; another send reports busy during that interval. Broadcast actions
 send a message, reload the named configuration, or suppress alarm logging and
 commands for 1–10 minutes. Monitoring continues. Reload preserves Silence Forever.
+
+Reloading the same file preserves outstanding local alarms, including cleared
+transients, when the complete channel path is unique before and after reload.
+QtALH reports how many it could not carry forward because the path changed,
+was removed, was ambiguous or now has Cancel, Disable or NoAck set. A fresh
+active alarm can require acknowledgement again because it may have recurred
+during the gap. Global mode uses fresh IOC observations.
+
 **Send Message** rejects text beginning with the reserved `RELOAD_FACILITY:`
 or `<number> MIN  ALH  WILL  NOT  SAVE ALARM LOG!!!!` control prefixes,
 including the looser forms legacy ALH receivers also act on (for example

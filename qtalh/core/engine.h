@@ -8,7 +8,7 @@ struct Event {
   int status = 0, severity = 0, acks = 0, ackt = 1;
   QString value;
 };
-// Severity outputs retain the latest failed value until the PV becomes writable.
+// Severity outputs retain the latest requested value across reconnections.
 enum class WriteKind { Value, Acknowledge, AckTransient, Severity, Heartbeat, AckValue };
 enum class OperationKind { Other, AckChannel, AckGroup, ChangeMask, ChangeGroupMask,
                            ForceMask, ForceGroupMask, MaskChannel };
@@ -88,6 +88,9 @@ struct State {
   // Releasing Disable while a reconnect update is pending defers the channel
   // SEVRPV write until that observation arrives instead of writing a 0 blip.
   bool deferredSeverityPv = false;
+  // A timed NoAck may cover a channel through an ancestor. Track the bit
+  // to restore separately so an automatic mask cannot end the timer early.
+  bool timedNoAck = false, ackAfterTimer = false;
   // The alarm log shows this channel in ERROR. Releasing a mask can drop that
   // ERROR (see applyMask); the next event then logs the recovery, even NO_ALARM.
   bool errorLogged = false;
@@ -171,7 +174,7 @@ public:
   static QString channelPath(const Node*);
   static QString nodeIdentity(const Node*);
   ChannelUpdate channelUpdate(Node*) const;
-  void restoreLocalAcknowledgements(const QHash<QString, int>&);
+  int restoreLocalAcknowledgements(const QHash<QString, int>&);
   static constexpr int MaximumShelfMinutes = 365 * 24 * 60;
   // Group operations skip existing shelves; replacement is channel-only.
   static bool validShelfUsername(const QString&);
@@ -283,6 +286,7 @@ private:
   void updatePresentation(Node*, const State& before, bool notify = true);
   void rebuildPresentation();
   void clearShelf(Node*, const QString& action);
+  void publishSeverity(Node*, int);
   void severityCommands(Node*, int, int);
   void rebuildBeep();
   void monitor(Node*);

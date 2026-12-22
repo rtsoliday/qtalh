@@ -673,12 +673,30 @@ private slots:
       e.event(n, {3, 2, 2, 1, "major"});
       QCOMPARE(e.state(n).unack, 4); // Preserve a transient error with ACKT enabled.
       e.acknowledge(n);
+      QCOMPARE(e.presentation(n).unack, 2);
+      QCOMPARE(accepted, 0);
+      QVERIFY(pv.writes.isEmpty());
+      e.acknowledge(n);
       QCOMPARE(pv.writes.size(), 2); QCOMPARE(pv.writes[0].value, 2.0);
       QCOMPARE(pv.writes[1].name, QString("ack")); QCOMPARE(accepted, 1);
       QCOMPARE(e.state(n).unack, 2); // IOC confirmation is still required.
       e.event(n, {3, 2, 0, 1, "major"});
       QCOMPARE(e.state(n).unack, 0); QVERIFY(!e.audible());
     }
+  }
+  void globalIndividualAckRequiresVisibleLatch() {
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root hidden --A--\n$ACKPV out 7\n"
+                         "CHANNEL root visible\n$ACKPV out 8\n");
+    FakePv pv;
+    Engine e(d, {true}, &pv);
+    for (auto n : d.channels()) {
+      e.event(n, {3, 2, 2, 1, "major"});
+      QCOMPARE(e.state(n).unack, 2);
+      e.acknowledge(n);
+    }
+    QCOMPARE(pv.writes.size(), 2);
+    QCOMPARE(pv.writes[0].name, QString("visible"));
+    QCOMPARE(pv.writes[1].value, 8.0);
   }
   void globalCommunicationErrorMasksAndRecovery() {
     for (bool noAckT : {false, true}) for (bool passive : {false, true}) {
@@ -1602,6 +1620,47 @@ private slots:
         parseConfig("GROUP NULL root\n$FORCEPV_CALC A + # invalid expression\n"));
   }
 
+  void forceOverlapWarningPreservesOrder() {
+    for (bool groupFirst : {true, false}) {
+      auto d = parseConfig("GROUP NULL root\n$FORCEPV groupGate D 1 0\nGROUP root branch\n"
+                           "CHANNEL branch pv\n$FORCEPV gate D 1 0\n");
+      QCOMPARE(d.warnings.size(), 1);
+      QVERIFY(d.warnings.first().contains("Overlapping $FORCEPV on pv"));
+      QVERIFY(d.warnings.first().contains("ancestor root"));
+      FakePv pv;
+      Engine e(d, {}, &pv);
+      e.start();
+      if (groupFirst) pv.numbers["groupGate"](1);
+      pv.numbers["gate"](0);
+      if (!groupFirst) pv.numbers["groupGate"](1);
+      auto n = d.channels()[0];
+      e.event(n, {3, 2, 2, 1, "high"});
+      QCOMPARE(e.state(n).mask[Disable], !groupFirst);
+      QCOMPARE(e.presentation(n).unack, groupFirst ? 2 : 0);
+    }
+  }
+  void forceMigrationWarnings() {
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$FORCEPV gate 0 1 -D---\n"
+                         "$FORCEPV duplicate D 1 0\nCHANNEL root second\n$FORCEPV other D NE 0\n"
+                         "CHANNEL root calc D\n$FORCEPV CALC ----- 0 1\n$FORCEPV_CALC A||B\n"
+                         "$FORCEPV_CALC_A input\n$FORCEPV_CALC_B 0\n");
+    QCOMPARE(d.warnings.size(), 5);
+    QVERIFY(d.warnings[0].contains("Line 3: $FORCEPV on pv"));
+    QVERIFY(d.warnings[1].contains("duplicate"));
+    QVERIFY(d.warnings[2].contains("Parsed as other -D--- 1 0"));
+    QVERIFY(d.warnings[3].contains("initial calculated zero"));
+    QVERIFY(d.warnings[4].contains("constant zero"));
+    QCOMPARE(d.channels()[0]->option("FORCEPV"), QString("gate ----- 1 0"));
+    QCOMPARE(d.channels()[1]->option("FORCEPV"), QString("other -D--- 1 0"));
+    FakePv pv;
+    Engine e(d, {}, &pv);
+    e.start();
+    QVERIFY(!pv.numbers.contains("0"));
+    auto n = d.channels()[2];
+    QVERIFY(e.state(n).mask[Disable]);
+    pv.numbers["input"](0);
+    QVERIFY(!e.state(n).mask[Disable]);
+  }
   void calcInputsThroughL() {
     auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$FORCEPV CALC D 1 0\n"
                          "$FORCEPV_CALC A+G+L>2\n$FORCEPV_CALC_A 1\n$FORCEPV_CALC_G input:g\n$FORCEPV_CALC_L 1\n");
@@ -1650,7 +1709,7 @@ private slots:
       auto observer = e.observe([&](const AlarmObservation& observation) { causes << observation.cause; });
       pv.writes.clear(); e.history.clear();
       e.setMask(group ? root : n, Mask::parse(noLog ? "D" : "DL"), automatic);
-      QCOMPARE(commands, QStringList({"channel-up", "group-up", "group-down"}));
+      QCOMPARE(commands, passive ? QStringList() : QStringList({"channel-up", "group-up", "group-down"}));
       QCOMPARE(logs.size(), noLog ? 0 : 1);
       if (!logs.isEmpty()) {
         QCOMPARE(logs[0].severity, 2);
@@ -2351,13 +2410,13 @@ private slots:
     QCOMPARE(e.history.size(), 1);
     QVERIFY(e.history[0].endsWith(" pv HIHI MAJOR 20"));
     QVERIFY(e.history[0].startsWith(QDateTime::fromMSecsSinceEpoch(time).toString("dd-MMM-yyyy HH:mm:ss")));
-    QCOMPARE(commands, QStringList({"channel-alarm", "group-alarm"}));
+    QCOMPARE(commands, passive ? QStringList() : QStringList({"channel-alarm", "group-alarm"}));
     QCOMPARE(e.state(d.root.get()).counts[2], 1);
     QCOMPARE(e.state(d.root.get()).unack, 2);
     QCOMPARE(pv.writes.size(), global && !passive ? 1 : 0);
     e.setMask(n, Mask::parse(noLog ? "L" : "-----"));
     e.event(n, {3, 2, 2, 1, "21"});
-    QCOMPARE(records, 1); QCOMPARE(e.history.size(), 1); QCOMPARE(commands.size(), 2);
+    QCOMPARE(records, 1); QCOMPARE(e.history.size(), 1); QCOMPARE(commands.size(), passive ? 0 : 2);
     QCOMPARE(pv.writes.size(), global && !passive ? 1 : 0);
     e.alarmLog = [&](Node*, const State&, qint64) { ++records; };
     e.event(n, {4, 1, 2, 1, "10"});
@@ -3741,7 +3800,7 @@ $GUIDANCE https://example.invalid/guide
     QVERIFY(pv.writes.isEmpty());
     QCOMPARE(e.state(d.root.get()).severity, 4); // The sibling still awaits observation.
     e.event(enabled, {severity ? 3 : 0, severity, severity, 1, "first"});
-    QCOMPARE(commands, severity ? QStringList({"branch-up", "root-up"}) : QStringList());
+    QCOMPARE(commands, severity && !passive ? QStringList({"branch-up", "root-up"}) : QStringList());
     QCOMPARE(e.state(d.root.get()).severity, severity);
     QCOMPARE(pv.writes.size(), global && !passive ? 2 : 0);
     for (const auto& write : pv.writes) {
@@ -3754,7 +3813,7 @@ $GUIDANCE https://example.invalid/guide
     QVERIFY(commands.isEmpty());
     QVERIFY(pv.writes.isEmpty());
     e.event(enabled, {});
-    QCOMPARE(commands, severity ? QStringList({"branch-down", "root-down"}) : QStringList());
+    QCOMPARE(commands, severity && !passive ? QStringList({"branch-down", "root-down"}) : QStringList());
   }
   void combinedCancelDisable_data() {
     QTest::addColumn<bool>("group"); QTest::addColumn<bool>("automatic");
@@ -4439,6 +4498,20 @@ $GUIDANCE https://example.invalid/guide
     QVERIFY(!e.state(n).mask[AckT]);
     QVERIFY(pv.alarms.contains(n->name));
     QCOMPARE(pv.writes.size(), 2);
+  }
+  void passiveSuppressesAutomaticCommands() {
+    for (bool passive : {false, true}) {
+      auto d = parseConfig("GROUP NULL root\n$SEVRCOMMAND UP_MAJOR group\n"
+                           "CHANNEL root pv\n$STATCOMMAND HIHI status\n$SEVRCOMMAND UP_MAJOR channel\n");
+      Engine e(d, {false, passive});
+      QStringList commands;
+      e.command = [&](QString command) { commands << command; };
+      const auto n = d.channels()[0];
+      e.event(n, {});
+      e.event(n, {3, 2, 2, 1, "alarm"});
+      QCOMPARE(e.state(n).unack, 2);
+      QCOMPARE(commands, passive ? QStringList() : QStringList({"channel", "status", "group"}));
+    }
   }
   void passive() {
     auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$ACKPV ack 7\n$SEVRPV sev");
@@ -5499,6 +5572,113 @@ $GUIDANCE https://example.invalid/guide
              QByteArray("\033[1m10-Sep-2026 12:00:00 service error\033[0m"));
     QVERIFY_THROWS_EXCEPTION(std::runtime_error, printerRecord("1 1 short", "bw"));
   }
+  void noAckReleaseFilteredRecovery() {
+    for (int count : {-1, 0, 1, 15})
+      for (const QString scenario : {"release-first", "normal-first", "second-outage", "major"}) {
+        auto d = parseConfig(QString("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER %1 5\n").arg(count));
+        FakePv pv;
+        Engine e(d, {}, &pv);
+        qint64 time = 1000;
+        e.now = e.monotonicNow = [&] { return time; };
+        e.start();
+        auto n = d.channels()[0];
+        const Event down{ALARM_NSTATUS, 4, 0, -1, "0"};
+        e.event(n, {});
+        e.setMask(n, Mask::parse("A"));
+        time += 1000;
+        e.event(n, down);
+        time += 6000;
+        e.tick();
+        QCOMPARE(e.state(n).severity, 4);
+        if (scenario == "normal-first") e.event(n, {});
+        else pv.pending.insert("pv");
+        e.resetMask(n);
+        pv.pending.clear();
+        const int expected = scenario == "second-outage" ? 4 : scenario == "major" ? 2 : 0;
+        if (scenario != "normal-first")
+          e.event(n, expected == 4 ? down : Event{expected ? 3 : 0, expected, expected, 1, "value"});
+        QCOMPARE(e.state(n).unack, expected);
+        QCOMPARE(e.audible(), expected != 0);
+        time += 6000;
+        e.tick();
+        QCOMPARE(e.state(n).severity, expected);
+        QCOMPARE(e.state(n).unack, expected);
+        QCOMPARE(e.state(d.root.get()).unack, expected);
+      }
+  }
+  void forceSettlesExpiredFilter() {
+    for (int arrival : {6999, 7000, 7100}) for (QString mask : {"D", "C"}) {
+      auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER -1 5\n"
+                           "$FORCEPV gate " + mask + " 1 0\n$SEVRCOMMAND UP_MAJOR signal\n");
+      FakePv pv;
+      Engine e(d, {}, &pv);
+      qint64 time = 1000;
+      e.now = e.monotonicNow = [&] { return time; };
+      QStringList commands;
+      e.command = [&](QString action) { commands << action; };
+      e.start();
+      auto n = d.channels()[0];
+      e.event(n, {});
+      time = 2000;
+      e.event(n, {3, 2, 2, 1, "high"});
+      time = arrival;
+      pv.numbers["gate"](1);
+      time = 8000;
+      e.tick();
+      QCOMPARE(commands, arrival < 7000 ? QStringList() : QStringList({"signal"}));
+    }
+  }
+  void timedNoAckRespectsPartialOverrides() {
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root forced\n$FORCEPV gate A 1 0\n"
+                         "CHANNEL root manual\nCHANNEL root ordinary\n");
+    FakePv pv;
+    Engine e(d, {}, &pv);
+    qint64 time = 1000;
+    e.monotonicNow = [&] { return time; };
+    e.start();
+    const auto channels = d.channels();
+    pv.numbers["gate"](1);
+    e.noAck(d.root.get(), true);
+    e.cancelNoAckTimer(channels[1]);
+    e.modifyMask(channels[1], Ack, 1);
+    time += 3600000;
+    e.tick();
+    QVERIFY(e.state(channels[0]).mask[Ack]);
+    QVERIFY(e.state(channels[1]).mask[Ack]);
+    QVERIFY(!e.state(channels[2]).mask[Ack]);
+    pv.numbers["gate"](0);
+    QVERIFY(!e.state(channels[0]).mask[Ack]);
+  }
+  void timedNoAckSurvivesForceReset() {
+    for (bool group : {false, true}) {
+      auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$FORCEPV gate D 1 0\n"
+                           "CHANNEL root sibling\n$FORCEPV other A 1 0\n");
+      FakePv pv;
+      Engine e(d, {}, &pv);
+      qint64 time = 1000;
+      e.now = e.monotonicNow = [&] { return time; };
+      e.start();
+      auto n = d.channels()[0], sibling = d.channels()[1];
+      for (auto c : d.channels()) e.event(c, {});
+      e.noAck(group ? d.root.get() : n, true);
+      pv.numbers["gate"](1);
+      QVERIFY(e.state(n).mask[Disable]);
+      pv.numbers["other"](1);
+      pv.numbers["gate"](0);
+      QVERIFY(!e.state(n).mask[Disable]);
+      QVERIFY(e.state(n).mask[Ack]);
+      e.event(n, {3, 2, 2, 1, "high"});
+      QCOMPARE(e.state(n).unack, 0);
+      QVERIFY(!e.audible());
+      time += 3600000;
+      e.tick();
+      QCOMPARE(e.state(n).unack, 2);
+      QVERIFY(e.audible());
+      QVERIFY(e.state(sibling).mask[Ack]);
+      pv.numbers["other"](0);
+      QVERIFY(!e.state(sibling).mask[Ack]);
+    }
+  }
   void noAckReleaseDuringPendingUpdateRelatchesRepeatOutage() {
     for (bool global : {false, true}) {
       auto d = parseConfig("GROUP NULL root\nCHANNEL root pv --A--\n");
@@ -5520,6 +5700,33 @@ $GUIDANCE https://example.invalid/guide
       e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
       QCOMPARE(e.state(n).unack, 4);
       QVERIFY(e.audible());
+    }
+  }
+  void severityOutputAfterSuppressedRecovery() {
+    for (int seconds : {1, 90}) {
+      auto d = parseConfig(QString("GROUP NULL root\nCHANNEL root pv D\n$SEVRPV out\n"
+                                   "$ACKPV ack 11\n$ALARMCOUNTFILTER 1 %1\n").arg(seconds));
+      FakePv pv;
+      Engine e(d, {true}, &pv);
+      qint64 time = 1000;
+      e.now = e.monotonicNow = [&] { return time; };
+      e.start();
+      auto n = d.channels()[0];
+      e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+      time += seconds * 1000 + 1;
+      e.tick();
+      pv.writes.clear();
+      pv.pending.insert("pv");
+      e.setMask(n, Mask{});
+      QVERIFY(pv.writes.isEmpty());
+      pv.pending.clear();
+      for (int i = 0; i < 2; ++i) e.event(n, {0, 0, 2, 1, "normal"});
+      QCOMPARE(e.state(n).unack, 0);
+      QVERIFY(!e.state(n).deferredSeverityPv);
+      QCOMPARE(pv.writes.size(), 1);
+      QCOMPARE(pv.writes[0].kind, WriteKind::Severity);
+      QCOMPARE(pv.writes[0].name, QString("out"));
+      QCOMPARE(pv.writes[0].value, 0.0);
     }
   }
   void disableReleaseDuringPendingUpdateDefersSeverityPv() {

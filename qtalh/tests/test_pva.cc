@@ -823,7 +823,7 @@ private slots:
     QVERIFY(recovered != old);
     recovered->ready();
     QTRY_COMPARE(recovered->submitted, QVector<double>{2});
-    // A confirmed severity write is no longer pending.
+    // Even after confirmation, a reboot needs the current severity again.
     recovered->done();
     QCoreApplication::processEvents();
     channel->state(pva::Channel::DISCONNECTED);
@@ -832,7 +832,33 @@ private slots:
     QVERIFY(channel->writer != recovered);
     channel->writer->ready();
     QCoreApplication::processEvents();
-    QCOMPARE(channel->writer->submitted, QVector<double>{});
+    QTRY_COMPARE(channel->writer->submitted, QVector<double>{2});
+  }
+  void severityOutputReplaysLastSharedValueOnly() {
+    PvAccess pv;
+    pv.prepare("pva://output");
+    pv.prepare("pva://output");
+    auto channel = provider->channels.back();
+    auto writer = channel->writer;
+    writer->ready();
+    QTRY_VERIFY(pv.canWrite("pva://output"));
+    for (int v : {2, -1}) {
+      QVERIFY(pv.put("pva://output", v, WriteKind::Severity));
+      writer->done();
+      QCoreApplication::processEvents();
+    }
+    QVERIFY(pv.put("pva://output", 7, WriteKind::Heartbeat));
+    writer->done();
+    QCoreApplication::processEvents();
+    QCOMPARE(writer->submitted, (QVector<double>{2, -1, 7}));
+    channel->state(pva::Channel::DISCONNECTED);
+    channel->state(pva::Channel::CONNECTED);
+    QTRY_VERIFY(channel->writer != writer);
+    channel->writer->ready();
+    QTRY_COMPARE(channel->writer->submitted, QVector<double>{-1});
+    channel->writer->done();
+    QCoreApplication::processEvents();
+    QCOMPARE(channel->writer->submitted.size(), 1);
   }
   void olderSeverityCompletionKeepsNewerValuePending() {
     PvAccess pv;

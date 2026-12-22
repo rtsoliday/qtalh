@@ -32,7 +32,16 @@ channel or every descendant channel in a group. **Reset** restores each channel'
 configured mask. **Close** (or **Dismiss** in the classic appearance) closes the
 dialog without undoing changes already applied.
 
+**NoAck for One Hour** stays in effect across automatic force and reset events.
+At expiry, the most recent automatic NoAck setting applies, or the channel's
+configured setting if no rule acted. A manual change to NoAck on a descendant
+takes it out of the group timer.
+
 ## Configure a Force PV
+
+Check `qtalh --validate` warnings before using a group rule and a descendant
+rule together. Their order of arrival matters. The last force or reset to act
+replaces the mask. Repeated values do not reapply it.
 
 To apply a mask automatically when another PV reaches a value, add a `$FORCEPV` directive to the target group or channel:
 

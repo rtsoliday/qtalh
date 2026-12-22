@@ -26,10 +26,10 @@ In global active mode, `-caputackt` writes each record's configured ACKT setting
 
 - **Silence (`-s`)** controls sound.
 - **Disable file logging (`-D`)** controls alarm and operation file writes; configured helper queues retain their behavior.
-- **Passive (`-S`)** controls CA/pvAccess writes and operator acknowledgement.
+- **Passive (`-S`)** suppresses CA/pvAccess writes, operator acknowledgement and automatic severity and status commands.
 - **Display filters** control which rows appear.
 
-These controls do not disable configured shell commands. Commands can run for configured severity/status transitions, and related-process actions run on request. `MASTER_ONLY` and stop-logging broadcasts impose additional command restrictions.
+Silence and file logging settings alone leave automatic commands enabled. Related-process actions remain available on request, including in passive mode. `MASTER_ONLY` and stop-logging broadcasts impose additional command restrictions.
 
 ## What a group represents
 

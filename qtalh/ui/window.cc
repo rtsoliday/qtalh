@@ -1350,7 +1350,12 @@ void Window::showLaterErrors() {
 void Window::showLoadWarnings() {
   if (doc.warnings.isEmpty()) return;
   for (const auto& warning : doc.warnings) qWarning("QtALH: %s", qPrintable(warning));
-  showMessage(doc.warnings.join('\n'));
+  // Keep the alarm tree usable even when many included rows need review.
+  if (doc.warnings.size() > 2)
+    showMessage(doc.warnings.first() + QString("\n%1 more warnings. Run qtalh --validate on this file for the full list.")
+                                         .arg(doc.warnings.size() - 1));
+  else
+    showMessage(doc.warnings.join('\n'));
 }
 void Window::showMessage(const QString& text) {
   if (!messageArea) return;
@@ -1926,14 +1931,19 @@ void Window::replace(Document d, bool snapshot) {
   const bool sameRuntime = !options.editor && !snapshot &&
       QFileInfo(d.filename).absoluteFilePath() == QFileInfo(doc.filename).absoluteFilePath();
   const auto savedShelves = sameRuntime ? engine->shelves() : QVector<ShelfSnapshot>();
-  QHash<QString, int> savedNotificationAcks;
-  if (sameRuntime && notifications) {
-    const auto active = notifications->policy.activeChannels();
+  // A fresh monitor cannot reconstruct a cleared local transient. Transfer
+  // only outstanding latches with a unique identity on both sides of reload.
+  QHash<QString, int> savedLocalAcks;
+  int outstanding = 0;
+  if (sameRuntime && !options.engine.global) {
     QHash<QString, int> counts;
     for (auto n : doc.channels()) ++counts[Engine::nodeIdentity(n)];
     for (auto n : doc.channels()) {
       auto id = Engine::nodeIdentity(n);
-      if (counts[id] == 1 && active.contains(id)) savedNotificationAcks[id] = engine->state(n).unack;
+      const int unack = engine->state(n).unack;
+      if (!unack) continue;
+      ++outstanding;
+      if (counts[id] == 1) savedLocalAcks.insert(id, unack);
     }
   }
   Node* runtimeSelection = nullptr;
@@ -2001,7 +2011,13 @@ void Window::replace(Document d, bool snapshot) {
   doc = std::move(d);
   setupEngine();
   engine->restoreShelves(savedShelves);
-  engine->restoreLocalAcknowledgements(savedNotificationAcks);
+  const int dropped = outstanding - engine->restoreLocalAcknowledgements(savedLocalAcks);
+  if (dropped) {
+    const auto warning = QString("Reload could not restore %1 outstanding local alarm(s). "
+                                 "Check removed, moved, duplicated or newly masked channels.").arg(dropped);
+    doc.warnings.prepend(warning);
+    logging->operation(nullptr, warning);
+  }
   treeModel->reset(&doc, engine.get());
   groupModel->reset(&doc, engine.get());
   treeView->setModel(treeModel);

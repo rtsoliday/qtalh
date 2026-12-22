@@ -20,7 +20,7 @@ Channel Access uses a shared non-preemptive context, socket notifiers, and a 100
 
 `PvRouter` sends names starting with `pva://` to the pvAccess client and all others to Channel Access, behind the same `PvService` interface. pvAccess callbacks arrive on EPICS threads; their values are queued and delivered on the GUI thread, matching the CA model. Because PVA alarms have no ACKS/ACKT, the pvAccess client keeps acknowledgement state for each `pva://` record in the runtime.
 
-The PVA inbox holds at most 4,096 updates or 4 MiB of accounted payload and
+The PVA inbox holds at most 16,384 updates or 16 MiB of accounted payload and
 delivers at most 256 updates per GUI turn. Received strings (value text,
 enumeration choices, alarm messages and status text) are truncated to 4,096
 characters, so a single update cannot exceed the budget. Overflow reports lost

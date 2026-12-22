@@ -82,7 +82,8 @@ private:
   QHash<QString, bool> initialAckT; // Keyed by record name.
   QSet<QString> initialAckTargets; // Configured CA names, retaining their fields.
   QSet<QString> initialAckWritten;
-  QHash<QString, double> pendingSeverity;
+  // Latest value per output, including successful writes lost on IOC restart.
+  QHash<QString, double> desiredSeverity, pendingSeverity;
   QSet<QString> writeUnavailable; // Reported once until writable or a write succeeds.
   QTimer timer, flushTimer;
   bool active = false, clearing = false, flushPending = false;
@@ -109,7 +110,7 @@ private:
     Read* read = nullptr;
     QString name;
     chid id = nullptr;
-    bool requested = false, owned = true;
+    bool requested = false;
   };
   struct Read {
     QHash<QString, QString> values;

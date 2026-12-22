@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QMediaPlayer>
+#include <QPointer>
 #include <QTimer>
 #include <QUrl>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -69,10 +70,9 @@ void AlarmSound::createPlayer() {
 void AlarmSound::abandonPlayer() {
   if (!player) return;
   auto* old = player;
-  player = nullptr;
   old->disconnect(this);
   if (old->state() != QProcess::NotRunning) {
-    kill();
+    kill(); // kill() targets player, which must still point to old here.
     if (!old->waitForFinished(100)) {
       // Do not block or keep reusing a process wedged in the kernel; clean it up
       // if it eventually exits and start a fresh ChildProcess instead.
@@ -90,6 +90,32 @@ void AlarmSound::abandonPlayer() {
 }
 void AlarmSound::start() {
   reset();
+#if defined(Q_OS_LINUX) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+  // A cold GStreamer scan can hang in unrelated plugins before Qt creates
+  // its player. Retry once with a private audio registry, confined to this
+  // child. Leave normal playback and explicitly configured plugin sets alone.
+  if (audioRegistry && audioRegistry->isValid()) {
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("GST_REGISTRY", audioRegistry->filePath("audio.bin"));
+    env.insert("GST_REGISTRY_1_0", audioRegistry->filePath("audio.bin"));
+    env.insert("GST_REGISTRY_UPDATE", "yes");
+    env.insert("GST_PLUGIN_LOADING_WHITELIST",
+               "coreelements,playback,audioconvert,audioresample,pulseaudio,alsa,autodetect,"
+               "ogg,vorbis,wavparse,audioparsers,typefindfunctions,volume,app,gio,audiorate,"
+               "mpg123,flac,pipewire,oss4,ossaudio,auparse,alaw,mulaw,opus,wavpack");
+    player->setProcessEnvironment(env);
+  } else if (!audioRegistry && !qEnvironmentVariableIsSet("GST_PLUGIN_LOADING_WHITELIST")) {
+    QTimer::singleShot(2500, this, [this, process = QPointer<QProcess>(player)] {
+      if (ready || !process || process != player || process->state() != QProcess::Running) return;
+      audioRegistry = std::make_unique<QTemporaryDir>();
+      if (!audioRegistry->isValid()) return;
+      const bool pending = waiting, test = testing;
+      abandonPlayer();
+      start();
+      if (pending) requestPlay(test); // The original request already rang the bell.
+    });
+  }
+#endif
   player->start(QCoreApplication::applicationFilePath(), {PlayerOption, file});
 }
 void AlarmSound::kill() {
@@ -128,6 +154,9 @@ void AlarmSound::play(bool test) {
   // Also ask a failed player again, so that the file returns when it can play.
   if ((!ready || failed) && !rang)
     if (bell) bell();
+  requestPlay(test);
+}
+void AlarmSound::requestPlay(bool test) {
   testing = test;
   waiting = true;
   requestId = ++nextRequest;

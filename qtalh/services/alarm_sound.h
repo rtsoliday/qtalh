@@ -2,6 +2,8 @@
 #include <QElapsedTimer>
 #include <QObject>
 #include <QProcess>
+#include <QTemporaryDir>
+#include <memory>
 #include <functional>
 namespace alh {
 // Plays the -p sound file in a child process of this same program, as ALH runs
@@ -28,6 +30,9 @@ public:
 private:
   QString file;
   QProcess* player;
+#if defined(Q_OS_LINUX) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+  std::unique_ptr<QTemporaryDir> audioRegistry;
+#endif
   QByteArray input;
   bool ready = false, waiting = false, playing = false, testing = false, failed = false;
   qint64 length = 0;     // Of the clip, in ms, once known.
@@ -35,6 +40,7 @@ private:
   void createPlayer();
   void abandonPlayer();
   void start();
+  void requestPlay(bool test);
   void kill();
   void reset();
   void read();

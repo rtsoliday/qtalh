@@ -440,6 +440,8 @@ void ChannelAccess::connected(Channel* c, long op) {
     subscribe(c);
     rightsChanged(c);
   } else if (op == CA_OP_CONN_DOWN) {
+    if (c->prepared && desiredSeverity.contains(c->name))
+      pendingSeverity.insert(c->name, desiredSeverity.value(c->name));
     c->haveLast = false; // Recovery must wait for a fresh subscription event.
     const auto serial = c->serial;
     QPointer<ChannelAccess> self(this);
@@ -631,7 +633,7 @@ bool ChannelAccess::put(const QString& n, double v, WriteKind kind) {
   if (options.passive)
     return false;
   if (kind == WriteKind::Severity)
-    pendingSeverity[n] = v;
+    desiredSeverity[n] = pendingSeverity[n] = v;
   for (auto c : channelsByName.value(n))
     if (!c->cancelled && c->id && ca_state(c->id) == cs_conn && ca_write_access(c->id)) {
       int status;
@@ -744,7 +746,7 @@ void ChannelAccess::clear() {
   clearing = true;
   for (auto& read : reads)
     for (auto& item : read->items)
-      if (item->id && item->owned)
+      if (item->id)
         ca_clear_channel(item->id);
   reads.clear();
   for (auto& c : channels) {
@@ -763,6 +765,7 @@ void ChannelAccess::clear() {
   }
   recheckPending = false;
   nextDeadline = connectionQuietUntil = 0;
+  desiredSeverity.clear();
   pendingSeverity.clear();
   writeUnavailable.clear();
   initialAckWritten.clear();
@@ -858,25 +861,11 @@ void ChannelAccess::readStrings(const QStringList& names,
     item->owner = this;
     item->read = read.get();
     item->name = name;
-    // Reuse an existing connected alarm channel (never cleared except by clear())
-    // so periodic Alarm Details value reads avoid opening/closing a CA channel every 2 s.
-    Channel* existing = nullptr;
-    for (auto* c : channelsByName.value(name))
-      if (c->alarm && !c->cancelled && c->id && ca_state(c->id) == cs_conn) {
-        existing = c;
-        break;
-      }
-    if (existing) {
-      item->id = existing->id;
-      item->owned = false;
-      item->requested = true;
-      if (!ca_read_access(existing->id) ||
-          ca_array_get_callback(DBR_STRING, 1, existing->id, readValue, item.get()) != ECA_NORMAL) {
-        --read->pending;
-        item->id = nullptr;
-      }
-    } else if (ca_create_channel(name.toLocal8Bit().constData(), readConnection, item.get(),
-                                 CA_PRIORITY_DEFAULT, &item->id) != ECA_NORMAL) {
+    // The get callback borrows item until CA completes it or clears the
+    // channel. Own a separate channel so timeout and clear() can cancel
+    // the outstanding get before releasing the Read and its items.
+    if (ca_create_channel(name.toLocal8Bit().constData(), readConnection, item.get(),
+                          CA_PRIORITY_DEFAULT, &item->id) != ECA_NORMAL) {
       --read->pending;
       item->id = nullptr;
     }
@@ -896,7 +885,7 @@ void ChannelAccess::finishRead(quint64 id) {
   auto owned = std::move(*found);
   reads.erase(found);
   for (auto& item : owned->items)
-    if (item->id && item->owned)
+    if (item->id)
       ca_clear_channel(item->id);
   ca_flush_io();
   if (owned->done)

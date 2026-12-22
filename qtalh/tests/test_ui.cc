@@ -2883,6 +2883,40 @@ private slots:
     QCOMPARE(w->alarmEngine().presentation(w->document().root.get()).shelved, 1);
   }
 
+  void reloadPreservesUniqueLocalTransients() {
+    QTemporaryDir dir;
+    auto o = options(false);
+    o.broadcast = true;
+    o.configDir = dir.path();
+    o.config = dir.filePath("config");
+    const QString common = "GROUP NULL root\nCHANNEL root cleared\nCHANNEL root acknowledged\n"
+                           "CHANNEL root ambiguousOld\nCHANNEL root ambiguousNew\n";
+    auto d = parseConfig(common + "CHANNEL root ambiguousOld\nCHANNEL root masked\nCHANNEL root moved\n");
+    saveConfig(d, o.config);
+    d.filename = o.config;
+    auto w = std::make_unique<Window>(d, o, false);
+    for (auto n : w->document().channels()) {
+      auto& engine = w->alarmEngine();
+      engine.event(n, {3, 2, 2, 1, "high"});
+      if (n->name == "acknowledged") engine.acknowledge(n);
+      else engine.event(n, {});
+    }
+    saveConfig(parseConfig(common + "CHANNEL root ambiguousNew\nCHANNEL root masked A\n"
+                           "GROUP root other\nCHANNEL other moved\nCHANNEL root added\n"), o.config);
+    Logging sender(o, "root");
+    QVERIFY(sender.sendBroadcast("reload", 0, true));
+    QTRY_COMPARE_WITH_TIMEOUT(w->document().channels().size(), 8, 5000);
+    QVERIFY(w->findChild<QLabel*>("messageArea")->text().contains("could not restore 5 outstanding"));
+    auto& current = w->alarmEngine();
+    for (auto n : w->document().channels()) {
+      // An active observation after a gap may be a fresh event.
+      if (n->name == "acknowledged") current.event(n, {3, 2, 2, 1, "high"});
+      else current.event(n, {});
+      const bool outstanding = n->name == "cleared" || n->name == "acknowledged";
+      QCOMPARE(current.state(n).unack, outstanding ? 2 : 0);
+    }
+    QCOMPARE(current.state(w->document().root.get()).unackCounts[2], 2);
+  }
   void reloadPreservesSilence_data() {
     QTest::addColumn<bool>("startupSilent");
     QTest::newRow("operator-enabled-sound") << true;
@@ -6214,6 +6248,32 @@ private slots:
     QTRY_COMPARE(table->model()->rowCount(), 0);
     QTRY_VERIFY(dialog->findChild<QLabel*>("activeAlarmsStatus")->text().contains("1 shelved not shown"));
   }
+  void activeAlarmGlobalAckMatchesDisplay() {
+    auto o = options(false);
+    o.engine.global = true;
+    auto w = std::make_unique<Window>(
+        parseConfig("GROUP NULL root\nCHANNEL root masked A\nCHANNEL root recovered\n"), o, false);
+    auto& e = w->alarmEngine();
+    const auto channels = w->document().channels();
+    for (auto n : channels) {
+      e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+      e.event(n, {3, 2, 2, 1, "high"});
+    }
+    w->findChild<QAction*>("Active Alarms...")->trigger();
+    auto table = w->findChild<QTableView*>("activeAlarmsTable");
+    auto acknowledge = w->findChild<QPushButton*>("activeAcknowledge");
+    QVERIFY(table && acknowledge);
+    QTRY_COMPARE(table->model()->rowCount(), 2);
+    const int masked = table->model()->index(0, 3).data().toString() == "masked" ? 0 : 1;
+    table->selectRow(masked);
+    QVERIFY(table->model()->index(masked, 0).data().toString().trimmed().isEmpty());
+    QVERIFY(!acknowledge->isEnabled());
+    table->selectAll();
+    QVERIFY(acknowledge->isEnabled());
+    acknowledge->click();
+    QCOMPARE(e.state(channels[0]).unack, 4);
+    QCOMPARE(e.state(channels[1]).unack, 2);
+  }
   void activeAlarmAcknowledgeOnlySelectedRows() {
     auto w = std::make_unique<Window>(sample(), options(false), false);
     w->show();
@@ -7624,9 +7684,19 @@ private slots:
     QCOMPARE(w->alarmEngine().state(g2->children[0].get()).unack, 0);
     QCOMPARE(w->alarmEngine().state(g1->children[0].get()).unack, 2);
   }
+  void activeAlarmsBulkClearPerformance_data() {
+    QTest::addColumn<int>("runs");
+    QTest::addColumn<bool>("survives");
+    QTest::newRow("incremental") << 64 << true;
+    QTest::newRow("reset") << 65 << true;
+    QTest::newRow("removed") << 65 << false;
+    QTest::newRow("large") << 1000 << true;
+  }
   void activeAlarmsBulkClearPerformance() {
+    QFETCH(int, runs);
+    QFETCH(bool, survives);
     QString text = "GROUP NULL root\n";
-    for (int i = 0; i < 2000; ++i) text += QString("CHANNEL root pv%1\n").arg(i);
+    for (int i = 0; i < 2 * runs; ++i) text += QString("CHANNEL root pv%1\n").arg(i);
     auto w = std::make_unique<Window>(parseConfig(text), options(false), false);
     w->show();
     auto channels = w->document().channels();
@@ -7635,15 +7705,57 @@ private slots:
     action->trigger();
     auto dialog = w->findChild<QDialog*>("activeAlarmsDialog"); QVERIFY(dialog);
     auto table = dialog->findChild<QTableView*>(); QVERIFY(table);
-    QTRY_COMPARE(table->model()->rowCount(), 2000);
+    QTRY_COMPARE(table->model()->rowCount(), 2 * runs);
+    auto acknowledge = dialog->findChild<QPushButton*>("activeAcknowledge");
+    QVERIFY(acknowledge);
+    const auto chosen = survives ? QString("pv1") : QString("pv0");
+    for (int r = 0; r < table->model()->rowCount(); ++r)
+      if (table->model()->index(r, 3).data().toString() == chosen) {
+        table->selectRow(r);
+        break;
+      }
+    QVERIFY(acknowledge->isEnabled());
     QElapsedTimer timer; timer.start();
-    // Clear every other alarm (1,000 scattered removal runs) and acknowledge the rest.
+    // Clear every other alarm, leaving the others unacknowledged.
     for (int i = 0; i < channels.size(); i += 2) {
       w->alarmEngine().event(channels[i], {0, 0, 0, 1, "0"});
       w->alarmEngine().acknowledge(channels[i]);
     }
-    QTRY_COMPARE_WITH_TIMEOUT(table->model()->rowCount(), 1000, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(table->model()->rowCount(), runs, 3000);
     QVERIFY2(timer.elapsed() < 3000, qPrintable(QString::number(timer.elapsed())));
+    const auto selected = table->selectionModel()->selectedRows(3);
+    QCOMPARE(selected.size(), int(survives));
+    if (survives) QCOMPARE(selected.first().data().toString(), chosen);
+    QCOMPARE(acknowledge->isEnabled(), survives);
+    acknowledge->click();
+    QCOMPARE(w->alarmEngine().state(channels[1]).unack, survives ? 0 : 2);
+    QCOMPARE(w->alarmEngine().state(channels[3]).unack, 2);
+  }
+  void alarmSoundColdStartupRecovery() {
+#if defined(Q_OS_LINUX) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+    if (qEnvironmentVariableIsSet("GST_PLUGIN_LOADING_WHITELIST"))
+      QSKIP("A plugin set was specified by the caller");
+    QTemporaryDir dir;
+    SuiteEnvironment env;
+    env.set("GST_REGISTRY", dir.filePath("normal.bin").toLocal8Bit());
+    env.set("QTALH_TEST_STUCK_SOUND", "open");
+    AlarmSound sound(QFINDTESTDATA("alarm.ogg"));
+    int bells = 0;
+    sound.bell = [&] { ++bells; };
+    sound.play(true);
+    const auto first = sound.playerId();
+    QVERIFY(first > 0);
+    qunsetenv("QTALH_TEST_STUCK_SOUND");
+    // A single test request must recover without a second play() or tick.
+    QTRY_VERIFY_WITH_TIMEOUT(sound.isPlaying(), 10000);
+    QCOMPARE(bells, 1);
+    QVERIFY(sound.playerId() != first);
+    QTRY_COMPARE(::kill(-pid_t(first), 0), -1);
+    QCOMPARE(errno, ESRCH);
+    QVERIFY(!QFileInfo::exists(dir.filePath("normal.bin")));
+#else
+    QSKIP("This fallback is specific to the Linux Qt 5 GStreamer backend");
+#endif
   }
   void alarmSoundRapidPlayStopPlay() {
     const QString file = QFINDTESTDATA("alarm.ogg");
