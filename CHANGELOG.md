@@ -4,7 +4,7 @@
 in `qtalh/core/version.h`) and the Motif ALH release it is based on. Each
 release is tagged `v<version>`.
 
-## Unreleased
+## 1.2.0
 
 Changes since 1.1.0:
 
@@ -46,6 +46,14 @@ Changes since 1.1.0:
 - Operation-log lines without a group or channel have one space after `: :`, as
   in ALH.
 - Alarm Details shows dates and values on one line instead of cutting them off.
+- A custom sound stops as soon as no alarm is audible, instead of playing to its
+  end after a silence or acknowledgement.
+- Changes to the facility beep threshold are recorded in the operation log.
+- `$SEVRCOMMAND DOWN_ALARM`, which never runs, is reported when a file is loaded.
+- In global active mode, a group's `$SEVRPV` output is also published at startup
+  when a Force PV has masked one of its channels.
+- A disconnected channel no longer holds up the other alarms of a notification,
+  and a lost connection pauses delivery even while a filter delays the ERROR.
 
 ## 1.1.0
 
