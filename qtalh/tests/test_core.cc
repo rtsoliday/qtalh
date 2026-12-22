@@ -4306,7 +4306,8 @@ $GUIDANCE https://example.invalid/guide
     e.start();
     QCOMPARE(e.state(d.root.get()).severity, 4);
     e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
-    QCOMPARE(commands, QStringList({"child-error", "root-error"}));
+    // Passive mode runs no automatic commands and writes no severity PVs.
+    QCOMPARE(commands, passive ? QStringList() : QStringList({"child-error", "root-error"}));
     QCOMPARE(pv.writes.size(), global && !passive ? 2 : 0);
     for (const auto& write : pv.writes) {
       QCOMPARE(write.kind, WriteKind::Severity);
