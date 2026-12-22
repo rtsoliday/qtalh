@@ -20,6 +20,7 @@ void PvRouter::cancelNumbers(const void* owner) {
   pva.cancelNumbers(owner);
 }
 void PvRouter::prepare(const QString& n) { route(n).prepare(n); }
+void PvRouter::prepareAck(const QString& n) { route(n).prepareAck(n); }
 bool PvRouter::canWrite(const QString& n) const {
   return isPvaName(n) ? pva.canWrite(n) : ca.canWrite(n);
 }

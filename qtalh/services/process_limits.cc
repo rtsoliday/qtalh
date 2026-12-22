@@ -1,6 +1,7 @@
 // See process_limits.h.
 #include "services/process_limits.h"
 #include <QDir>
+#include <QFile>
 #ifndef Q_OS_WIN
 #include <sys/resource.h>
 #endif
@@ -26,6 +27,18 @@ bool raiseOpenFileLimit() {
 #ifdef Q_OS_MACOS
   // macOS rejects an unlimited soft limit; its kernel ceiling is OPEN_MAX.
   if (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > OPEN_MAX) limit.rlim_cur = OPEN_MAX;
+#elif defined(Q_OS_LINUX)
+  // Linux caps RLIMIT_NOFILE at /proc/sys/fs/nr_open; RLIM_INFINITY fails with EPERM.
+  if (limit.rlim_cur == RLIM_INFINITY) {
+    rlim_t ceiling = 1048576;
+    QFile nrOpen("/proc/sys/fs/nr_open");
+    if (nrOpen.open(QIODevice::ReadOnly)) {
+      bool ok = false;
+      const auto value = nrOpen.readAll().trimmed().toULongLong(&ok);
+      if (ok && value > 0) ceiling = rlim_t(value);
+    }
+    limit.rlim_cur = ceiling;
+  }
 #endif
   if (limit.rlim_cur <= inherited || setrlimit(RLIMIT_NOFILE, &limit) != 0) return false;
   inheritedSoft = inherited;

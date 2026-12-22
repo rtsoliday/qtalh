@@ -565,7 +565,43 @@ private slots:
     QTRY_COMPARE(results, 1);
     now = 20000;
     service.poll();
-    QVERIFY(!report(service.analytics, now).rows[0].channel.available);
+    auto afterGap = report(service.analytics, now);
+    QCOMPARE(afterGap.rows[0].stats.gaps, qint64(1));
+    QVERIFY(afterGap.rows[0].channel.available);
+  }
+  void clockStepRebaselinesQuietChannels() {
+    auto doc = parseConfig("GROUP NULL root\nCHANNEL root quiet\nCHANNEL root standing\n");
+    Engine e(doc);
+    qint64 mono = 0, utc = 1700000000000;
+    AnalyticsService service;
+    service.monotonicNow = [&] { return mono; };
+    service.utcNow = [&] { return utc; };
+    service.attach(&e, "/test.alh");
+    auto quiet = doc.channels()[0], standing = doc.channels()[1];
+    e.event(quiet, {0, 0, 0, 1, "0"});
+    e.event(standing, {3, 2, 2, 1, "2"});
+    // Simulate a 5-second NTP wall-clock step while monotonic advances 1 second.
+    mono = 1000;
+    utc += 6000;
+    service.poll();
+    // Both channels record the gap but stay available; quiet's next alarm must count.
+    auto r1 = report(service.analytics, mono + 500);
+    QCOMPARE(r1.rows.size(), 2);
+    for (const auto& row : r1.rows) {
+      QCOMPARE(row.stats.gaps, qint64(1));
+      QVERIFY(row.channel.available);
+    }
+    mono = 2000;
+    utc += 1000;
+    e.event(quiet, {3, 2, 2, 1, "9"});
+    auto r2 = report(service.analytics, mono + 500);
+    bool foundQuiet = false;
+    for (const auto& row : r2.rows)
+      if (row.channel.pv == "quiet") {
+        foundQuiet = true;
+        QCOMPARE(row.stats.activations, qint64(1));
+      }
+    QVERIFY(foundQuiet);
   }
   void configuredDisabledChannelsAreExcluded() {
     auto doc = parseConfig("GROUP NULL root\nCHANNEL root on\nCHANNEL root off -D---\nCHANNEL root gone C----\n");

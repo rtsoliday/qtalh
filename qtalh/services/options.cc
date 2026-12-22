@@ -165,8 +165,11 @@ Options parseOptions(const QStringList& arguments) {
     o.config = "ALH-default.alhConfig";
   auto resolve = [](const QString& directory, const QString& path) {
     // ALH treats explicit relative paths as overrides of -f/-l and ALARMHANDLER.
-    const bool explicitPath = QDir::isAbsolutePath(path) || path.startsWith("./") ||
-                              path.startsWith("../");
+    bool explicitPath = QDir::isAbsolutePath(path) || path.startsWith("./") ||
+                        path.startsWith("../");
+#ifdef Q_OS_WIN
+    explicitPath |= path.startsWith(".\\") || path.startsWith("..\\");
+#endif
     return QFileInfo(explicitPath ? path : QDir(directory).filePath(path)).absoluteFilePath();
   };
   if (!o.config.isEmpty())

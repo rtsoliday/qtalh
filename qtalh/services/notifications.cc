@@ -98,11 +98,17 @@ NotificationService::~NotificationService() {
     reply->disconnect(this);
     reply->abort();
   }
-  // Kill only our outstanding mail children.
+  // Kill only our outstanding mail children without blocking 30 s in ~QProcess.
   for (auto p : findChildren<QProcess*>(QString(), Qt::FindDirectChildrenOnly)) {
     p->disconnect(this);
-    if (p->state() != QProcess::NotRunning)
+    if (p->state() != QProcess::NotRunning) {
       p->kill();
+      if (!p->waitForFinished(100)) {
+        p->setParent(nullptr);
+        connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                p, &QObject::deleteLater);
+      }
+    }
   }
 }
 void NotificationService::record(const QString& s) {
@@ -359,11 +365,23 @@ void NotificationService::dispatch(NotificationEnvelope e) {
     timeout->setSingleShot(true);
     timeout->setInterval(transportTimeoutMs);
     auto done = std::make_shared<bool>(false);
-    auto complete = [this, p, e, done](bool ok, bool retry, const QString& reason) {
+    auto retire = [p] {
+      if (p->state() == QProcess::NotRunning) {
+        p->deleteLater();
+      } else {
+        // Never destroy a still-running QProcess on the GUI thread: ~QProcess
+        // blocks synchronously in waitForFinished(30000).
+        p->setParent(nullptr);
+        QObject::connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                         p, &QObject::deleteLater);
+      }
+    };
+    auto complete = [this, timeout, e, done, retire](bool ok, bool retry, const QString& reason) {
       if (*done)
         return;
       *done = true;
-      p->deleteLater();
+      timeout->stop();
+      retire();
       finish(e, ok, retry, reason);
     };
     connect(p, &QProcess::started, p, [p, message] {
@@ -421,8 +439,10 @@ void NotificationService::dispatch(NotificationEnvelope e) {
   connect(timeout, &QTimer::timeout, reply, [reply] { reply->abort(); });
   connect(reply, &QNetworkReply::finished, this, [this, reply, e, tooLarge] {
     int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    bool ok = code >= 200 && code < 300 && reply->error() == QNetworkReply::NoError && !*tooLarge;
-    bool retry = !ok && !*tooLarge && (code == 0 || code == 429 || code >= 500);
+    const bool transportError = reply->error() != QNetworkReply::NoError;
+    bool ok = code >= 200 && code < 300 && !transportError && !*tooLarge;
+    const bool interruptedAfterOk = !ok && !*tooLarge && code >= 200 && code < 300 && transportError;
+    bool retry = !ok && !*tooLarge && (code == 0 || code == 429 || code >= 500 || interruptedAfterOk);
     int delay = reply->rawHeader("Retry-After").toInt();
     if (!delay) {
       auto date = QDateTime::fromString(QString::fromLatin1(reply->rawHeader("Retry-After")),
@@ -431,9 +451,10 @@ void NotificationService::dispatch(NotificationEnvelope e) {
         delay = int(QDateTime::currentDateTimeUtc().secsTo(date));
     }
     finish(e, ok, retry,
-           *tooLarge ? "Webhook response exceeded 64 KiB"
-           : code    ? QString("HTTP %1").arg(code)
-                     : "Webhook network/TLS failure or timeout; acceptance uncertain",
+           *tooLarge            ? "Webhook response exceeded 64 KiB"
+           : interruptedAfterOk ? QString("Webhook interrupted after HTTP %1; acceptance uncertain").arg(code)
+           : code               ? QString("HTTP %1").arg(code)
+                                : "Webhook network/TLS failure or timeout; acceptance uncertain",
            qBound(0, delay, 600));
     reply->deleteLater();
   });

@@ -37,14 +37,32 @@ QString launchCommand(QString command) {
   if (command.startsWith("MASTER_ONLY")) command = command.mid(11).trimmed();
   // Prefer the Qt display manager while preserving arguments, quoting, and
   // redirects. A command line can start several displays, as in "medm a; medm b":
-  // check the first word after each unquoted separator.
-  static const QRegularExpression executable(R"(\s*("[^"]+"|'[^']+'|[^\s;&|<>]+))");
+  // check the command word after each unquoted separator, skipping leading
+  // subshell '(' tokens and VAR=value environment assignments.
+  static const QRegularExpression executable(R"(\s*("[^"]+"|'[^']+'|[^\s;&|<>()]+))");
+  static const QRegularExpression envAssign(R"(^[A-Za-z_][A-Za-z0-9_]*=)");
   static const QString separators(";&|\n");
   for (int i = 0; i < command.size();) {
-    const auto match = executable.match(command, i, QRegularExpression::NormalMatch,
-                                        QRegularExpression::AnchoredMatchOption);
-    if (match.hasMatch()) {
+    int pos = i;
+    while (pos < command.size()) {
+      while (pos < command.size() && (command[pos].isSpace() || command[pos] == '(')) ++pos;
+      const auto match = executable.match(command, pos, QRegularExpression::NormalMatch,
+                                          QRegularExpression::AnchoredMatchOption);
+      if (!match.hasMatch()) break;
       QString program = match.captured(1);
+      if (envAssign.match(program).hasMatch()) {
+        // Advance past the full VAR=value token (including quoted values).
+        pos = match.capturedStart(1);
+        QChar quote;
+        for (; pos < command.size() && (!quote.isNull() || (!command[pos].isSpace() && !separators.contains(command[pos]))); ++pos) {
+#ifndef Q_OS_WIN
+          if (command[pos] == '\\' && quote != '\'') { ++pos; continue; }
+#endif
+          if (quote.isNull() ? command[pos] == '"' || command[pos] == '\'' : command[pos] == quote)
+            quote = quote.isNull() ? command[pos] : QChar();
+        }
+        continue;
+      }
       if (program.startsWith('"') || program.startsWith('\''))
         program = program.mid(1, program.size() - 2);
       program.replace('\\', '/');
@@ -53,6 +71,7 @@ QString launchCommand(QString command) {
         command.replace(match.capturedStart(1), match.capturedLength(1), "qtedm");
         i = match.capturedStart(1);
       }
+      break;
     }
     QChar quote;
     for (; i < command.size() && (!quote.isNull() || !separators.contains(command[i])); ++i) {
@@ -678,7 +697,7 @@ Window::Window(Document d, Options o, bool connections)
     }
   });
   beepTimer.start();
-  if (!options.sound.isEmpty()) {
+  if (!options.editor && !options.sound.isEmpty()) {
     // A bad custom file or media backend must not silence future alarms: the
     // player falls back to the ordinary system bell.
     sound = new AlarmSound(options.sound, this);
@@ -775,12 +794,16 @@ void Window::setupEngine() {
     logging->reload = [this] {
       QTimer::singleShot(0, this, [this] {
         // replace() closes, clears or deletes every dialog of this window, so it
-        // waits for their file choosers, editors and warnings to return.
-        for (auto dialog : findChildren<QDialog*>(QString(), Qt::FindDirectChildrenOnly))
-          if (hostsModal(dialog)) {
-            QTimer::singleShot(250, this, [this] { logging->reload(); });
-            return;
-          }
+        // waits for file choosers, editors, print dialogs and warnings (whether
+        // parented directly to this window or to a child dialog) to return.
+        bool busy = hostsModal(this) || (runtime && hostsModal(runtime));
+        if (!busy)
+          for (auto dialog : findChildren<QDialog*>(QString(), Qt::FindDirectChildrenOnly))
+            if (hostsModal(dialog)) { busy = true; break; }
+        if (busy) {
+          QTimer::singleShot(250, this, [this] { logging->reload(); });
+          return;
+        }
         try {
           replace(loadConfig(doc.filename, options.configDir), false);
           // Audit only a validated reload, never editor snapshots or a rejected file.
@@ -1150,6 +1173,7 @@ void Window::buildUi() {
           [this](bool yes) { engine->setSilenceCurrent(yes); });
   messageArea = new QLabel;
   messageArea->setObjectName("messageArea");
+  messageArea->setTextFormat(Qt::PlainText);
   messageArea->setWordWrap(true);
   if (legacyAppearance()) {
     messageBanner = messageArea;
@@ -1231,14 +1255,23 @@ void Window::buildUi() {
   runtime->installEventFilter(this);
   if (!options.font.isEmpty()) {
     QFont f;
+    static const QRegularExpression fixedAlias(R"(^(\d+)x(\d+)$)");
+    const auto aliasMatch = fixedAlias.match(options.font.trimmed());
     auto parts = options.font.split('-');
     if (options.font.startsWith('-') && parts.size() > 7) {
       f = QFont(parts.value(2), 10);
       bool ok = false;
       int px = parts.value(7).toInt(&ok);
-      if (ok && px > 0)
+      if (ok && px > 0) {
         f.setPixelSize(px);
+      } else if (parts.size() > 8) {
+        int decipoints = parts.value(8).toInt(&ok);
+        if (ok && decipoints > 0) f.setPointSizeF(decipoints / 10.0);
+      }
       f.setBold(parts.value(3) == "bold");
+    } else if (aliasMatch.hasMatch()) {
+      f = contentFont();
+      f.setPixelSize(qMax(6, aliasMatch.captured(2).toInt()));
     } else if (!f.fromString(options.font))
       f = QFont(options.font);
     setPresentationFont(runtimeButton, f);
@@ -1273,6 +1306,7 @@ void Window::error(const QString& s) {
       laterErrors.clear();
       laterErrorCount = 0;
       auto popup = new QMessageBox(QMessageBox::Warning, "ALH Message", s, QMessageBox::Ok, this);
+      popup->setTextFormat(Qt::PlainText);
       popup->setAttribute(Qt::WA_DeleteOnClose);
       // QMessageBox is modal by default, which would stop operators opening the
       // window, acknowledging or silencing until they dismiss it. ALH's message
@@ -1281,6 +1315,11 @@ void Window::error(const QString& s) {
       popup->setModal(QApplication::activeModalWidget() != nullptr);
       errorPopup = popup;
       popup->show();
+      // Keep this as the QObject parent, but bind WM_TRANSIENT_FOR to the
+      // visible compact window when the main window is hidden.
+      if (!isVisible() && runtime && runtime->isVisible() &&
+          popup->windowHandle() && runtime->windowHandle())
+        popup->windowHandle()->setTransientParent(runtime->windowHandle());
     } else {
       // Thousands of PVs can disconnect at once, and updating the message for
       // each would block the program. Collect them, and list only the latest.
@@ -1296,6 +1335,9 @@ void Window::showLaterErrors() {
   laterErrorsPending = false;
   if (!errorPopup || laterErrors.isEmpty()) return;
   const int omitted = laterErrorCount - laterErrors.size();
+  errorPopup->setInformativeText(
+      QString("%1 additional message%2 arrived (see Show Details or the operation log).")
+          .arg(laterErrorCount).arg(laterErrorCount == 1 ? "" : "s"));
   errorPopup->setDetailedText(
       (omitted ? QString("%1 earlier messages are not shown here; see the operation log.\n").arg(omitted)
                : QString()) + laterErrors.join('\n'));
@@ -1319,7 +1361,7 @@ void Window::refresh() {
   dirty = false;
   // Keep expansion and action targets synchronized as filtered rows appear or
   // disappear. Surviving rows retain their indexes through incremental updates.
-  QSet<Node*> expanded;
+  QSet<Node*> expanded, previouslyVisible;
   Node* currentTree = treeModel->node(treeView->currentIndex());
   Node* currentGroup = groupModel->node(groupView->currentIndex());
   std::function<void(QModelIndex, bool)> visit = [&](QModelIndex parent, bool restore) {
@@ -1327,11 +1369,16 @@ void Window::refresh() {
       auto index = treeModel->index(row, 0, parent);
       auto node = treeModel->node(index);
       if (restore) {
-        treeView->setExpanded(index, expanded.contains(node));
+        // Expand branches that just reappeared under a display filter (e.g.
+        // ROOT after all alarms had cleared) so new alarms are not hidden.
+        treeView->setExpanded(index, expanded.contains(node) || !previouslyVisible.contains(node));
         if (node == currentTree)
           treeView->setCurrentIndex(index);
-      } else if (treeView->isExpanded(index))
-        expanded.insert(node);
+      } else {
+        previouslyVisible.insert(node);
+        if (treeView->isExpanded(index))
+          expanded.insert(node);
+      }
       visit(index, restore);
     }
   };
@@ -1924,6 +1971,14 @@ void Window::replace(Document d, bool snapshot) {
     delete dialog.data();
   // Detach views before old model objects are released. Dialogs marked
   // keepOnReplace hold no document, node or engine state and stay open.
+  if (errorPopup) {
+    auto* dying = errorPopup.data();
+    errorPopup = nullptr;
+    laterErrors.clear();
+    laterErrorCount = 0;
+    laterErrorsPending = false;
+    dying->close();
+  }
   for (auto dialog : findChildren<QDialog*>(QString(), Qt::FindDirectChildrenOnly)) {
     // The reused Help window holds no configuration state.
     if (dialog->objectName() == "helpWindow") continue;
@@ -2140,7 +2195,6 @@ void Window::saveTo(const QString& p) {
     written.removeAll(path);
   } catch (const std::exception& e) {
     written.removeAll(path);
-    savedIncludes.clear();
     for (const auto& f : files.mid(1))
       if (written.contains(f.path)) savedIncludes.insert(f.path, f.text);
     throw ParseError(QString::fromUtf8(e.what()) +
@@ -2825,7 +2879,10 @@ void Window::properties() {
       const auto previous = n->directives;
       QVector<Directive> notify;
       for (const auto& d : n->directives) if (isNotificationDirective(d.key)) notify << d;
-      n->name = name->text().trimmed(); n->directives = notify;
+      const auto trimmedName = name->text().trimmed();
+      if (trimmedName.isEmpty() || trimmedName.contains(QRegularExpression("\\s")))
+        throw ParseError("Name must be a nonempty token");
+      n->name = trimmedName; n->directives = notify;
       if (!n->group) n->mask = Mask::parse(mask->text());
       for (const auto& key : {"ALIAS", "COMMAND", "SEVRPV", "BEEPSEVR", "FORCEPV_CALC"})
         n->setOption(key, edits[key]->text());

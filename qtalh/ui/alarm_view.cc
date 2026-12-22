@@ -215,7 +215,7 @@ AlarmView::AlarmView(bool isTree, QWidget* parent) : QTreeView(parent), tree(isT
   offscreenTimer.setSingleShot(true);
   offscreenTimer.setInterval(100);
   connect(&offscreenTimer, &QTimer::timeout, this, [this] { updateOffscreen(); });
-  connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { updateOffscreen(); });
+  connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { scheduleOffscreen(); });
 }
 void AlarmView::resizeEvent(QResizeEvent* event) {
   QTreeView::resizeEvent(event);
@@ -272,7 +272,7 @@ void AlarmView::updateOffscreen() {
   if (offscreenUpdating || offscreenGeometryUpdating || !offscreenBar) return;
   offscreenUpdating = true;
   offscreenTimer.stop();
-  nearestAbove = nearestBelow = QModelIndex();
+  QModelIndex aboveTarget, belowTarget;
   int above = 0, below = 0, worstAbove = 0, worstBelow = 0;
   // Measure a button, not the bar, whose hint shrinks while both are hidden.
   const auto margins = offscreenBar->layout()->contentsMargins();
@@ -289,13 +289,15 @@ void AlarmView::updateOffscreen() {
     if (middle < 0) {
       ++above;
       worstAbove = qMax(worstAbove, severity);
-      nearestAbove = index;
+      aboveTarget = index;
     } else if (middle > limit) {
       ++below;
       worstBelow = qMax(worstBelow, severity);
-      if (!nearestBelow.isValid()) nearestBelow = index;
+      if (!belowTarget.isValid()) belowTarget = index;
     }
   }
+  nearestAbove = aboveTarget;
+  nearestBelow = belowTarget;
   auto show = [](MotifButton* button, int count, int severity, const QString& arrow) {
     button->setVisible(count > 0);
     if (!count) return;
@@ -708,6 +710,15 @@ void AlarmView::currentChanged(const QModelIndex& current, const QModelIndex& pr
   // the current cell. Repaint both rows so neither keeps a stale highlight.
   updateRow(current);
   updateRow(previous);
+}
+QModelIndex AlarmView::moveCursor(CursorAction action, Qt::KeyboardModifiers modifiers) {
+  const auto next = QTreeView::moveCursor(action, modifiers);
+  // Clicking mask/beep controls sets currentIndex to column 6 or 7 so that
+  // group contents stay put. Keyboard navigation must return to the name cell
+  // so Up/Down updates Window::selection and Ctrl+A targets the highlighted row.
+  if (next.isValid() && (next.column() == 6 || next.column() == 7))
+    return next.sibling(next.row(), 2);
+  return next;
 }
 bool AlarmView::viewportEvent(QEvent* event) {
   if (event->type() == QEvent::Resize) scheduleOffscreen();

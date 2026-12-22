@@ -7544,6 +7544,223 @@ private slots:
     QVERIFY(sizes[2].width() > sizes[0].width());
     QVERIFY(sizes[3].height() > sizes[1].height());
   }
+  void propertiesRejectsWhitespaceInNodeName() {
+    auto doc = parseConfig("GROUP NULL root\nCHANNEL root pv:a\n");
+    auto w = std::make_unique<Window>(std::move(doc), options(true), false);
+    w->show();
+    // Attempt to rename channel with whitespace ("pv:a D") which would silently set Disable mask.
+    auto view = w->findChild<QTreeView*>("groupContents"); QVERIFY(view);
+    view->setCurrentIndex(view->model()->index(0, 2));
+    auto propAction = actionNamed(w.get(), "Properties Window"); QVERIFY(propAction);
+    propAction->trigger();
+    auto prop = w->findChild<QDialog*>("propertiesDialog"); QVERIFY(prop);
+    auto nameEdit = prop->findChild<QLineEdit*>("propertyNAME"); QVERIFY(nameEdit);
+    auto buttons = prop->findChild<QDialogButtonBox*>(); QVERIFY(buttons);
+    QString warningText;
+    QTimer::singleShot(0, [&] {
+      QTRY_VERIFY(QApplication::activeModalWidget());
+      if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+        warningText = box->text();
+        box->accept();
+      }
+    });
+    nameEdit->setText("pv:a D");
+    buttons->button(QDialogButtonBox::Apply)->click();
+    QVERIFY(warningText.contains("nonempty token"));
+    QCOMPARE(w->document().channels()[0]->name, QString("pv:a"));
+    QCOMPARE(w->document().channels()[0]->mask.text(), QString("-----"));
+  }
+  void failedSavePreservesUntouchedIncludeSnapshots() {
+#ifdef Q_OS_WIN
+    QSKIP("POSIX read-only permission check");
+#else
+    QTemporaryDir dir;
+    const auto incPath = dir.filePath("shared.alhConfig");
+    const auto topPath = dir.filePath("top.alhConfig");
+    {
+      QFile inc(incPath); QVERIFY(inc.open(QIODevice::WriteOnly));
+      inc.write("CHANNEL sub pv:inc\n");
+    }
+    {
+      QFile top(topPath); QVERIFY(top.open(QIODevice::WriteOnly));
+      top.write("GROUP NULL root\nGROUP root sub\nINCLUDE sub shared.alhConfig\nCHANNEL root pv:top\n");
+    }
+    auto o = options(true); o.config = topPath; o.configDir = dir.path();
+    auto w = std::make_unique<Window>(loadConfig(topPath, dir.path()), o, false);
+    w->addNode(false, "pv:new");
+    // Make top-level file read-only so the first save fails.
+    QVERIFY(QFile::setPermissions(topPath, QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+    QVERIFY_THROWS_EXCEPTION(ParseError, w->saveTo(topPath));
+    // Restore write permission on top-level file, make INCLUDE read-only: if
+    // savedIncludes had been wiped, saveTo() would prompt/try to rewrite shared.alhConfig.
+    QVERIFY(QFile::setPermissions(topPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    QVERIFY(QFile::setPermissions(incPath, QFileDevice::ReadOwner));
+    w->saveTo(topPath);
+    QVERIFY(QFile::setPermissions(incPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    QFile saved(topPath); QVERIFY(saved.open(QIODevice::ReadOnly));
+    QVERIFY(saved.readAll().contains("pv:new"));
+#endif
+  }
+  void treeKeyboardNavigationAfterMaskClick() {
+    auto doc = parseConfig("GROUP NULL root\nGROUP root g1\nCHANNEL g1 p1\nGROUP root g2\nCHANNEL g2 p2\n");
+    auto w = std::make_unique<Window>(std::move(doc), options(false), false);
+    w->show();
+    auto tree = w->findChild<QTreeView*>("alarmTree"); QVERIFY(tree);
+    tree->expandAll();
+    auto g1 = w->document().root->children[0].get();
+    auto g2 = w->document().root->children[1].get();
+    w->alarmEngine().event(g1->children[0].get(), {3, 2, 2, 1, "1"});
+    w->alarmEngine().event(g2->children[0].get(), {3, 2, 2, 1, "2"});
+    const auto rootIdx = tree->model()->index(0, 0);
+    const auto g1Mask = tree->model()->index(0, 6, rootIdx);
+    tree->setCurrentIndex(g1Mask);
+    tree->setFocus();
+    QTest::keyClick(tree, Qt::Key_Down);
+    QCOMPARE(tree->currentIndex().column(), 2);
+    QCOMPARE(static_cast<AlarmModel*>(tree->model())->node(tree->currentIndex()), g2);
+    // Acknowledge Alarm (Ctrl+A) must now acknowledge g2 (highlighted), not g1!
+    auto ackAction = actionNamed(w.get(), "Acknowledge Alarm"); QVERIFY(ackAction);
+    ackAction->trigger();
+    QCOMPARE(w->alarmEngine().state(g2->children[0].get()).unack, 0);
+    QCOMPARE(w->alarmEngine().state(g1->children[0].get()).unack, 2);
+  }
+  void activeAlarmsBulkClearPerformance() {
+    QString text = "GROUP NULL root\n";
+    for (int i = 0; i < 2000; ++i) text += QString("CHANNEL root pv%1\n").arg(i);
+    auto w = std::make_unique<Window>(parseConfig(text), options(false), false);
+    w->show();
+    auto channels = w->document().channels();
+    for (auto* c : channels) w->alarmEngine().event(c, {3, 2, 2, 1, "2"});
+    auto action = actionNamed(w.get(), "Active Alarms..."); QVERIFY(action);
+    action->trigger();
+    auto dialog = w->findChild<QDialog*>("activeAlarmsDialog"); QVERIFY(dialog);
+    auto table = dialog->findChild<QTableView*>(); QVERIFY(table);
+    QTRY_COMPARE(table->model()->rowCount(), 2000);
+    QElapsedTimer timer; timer.start();
+    // Clear every other alarm (1,000 scattered removal runs) and acknowledge the rest.
+    for (int i = 0; i < channels.size(); i += 2) {
+      w->alarmEngine().event(channels[i], {0, 0, 0, 1, "0"});
+      w->alarmEngine().acknowledge(channels[i]);
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(table->model()->rowCount(), 1000, 3000);
+    QVERIFY2(timer.elapsed() < 3000, qPrintable(QString::number(timer.elapsed())));
+  }
+  void alarmSoundRapidPlayStopPlay() {
+    const QString file = QFINDTESTDATA("alarm.ogg");
+    QVERIFY(!file.isEmpty());
+    AlarmSound sound(file);
+    QStringList errors;
+    sound.error = [&](const QString& e) { errors << e; };
+    sound.play(false);
+    sound.stop();
+    sound.play(false);
+    QTRY_VERIFY_WITH_TIMEOUT(sound.isPlaying() || !errors.isEmpty(), 10000);
+    QVERIFY2(errors.isEmpty(), qPrintable(errors.join('\n')));
+    sound.stop();
+    QVERIFY(!sound.isBusy());
+  }
+  void errorPopupPlainTextAndInformativeText() {
+    auto o = options(false); o.noErrorPopup = false; o.mainWindow = true;
+    auto w = std::make_unique<Window>(sample(), o, false);
+    w->setAttribute(Qt::WA_DeleteOnClose, false);
+    w->showInitial();
+    QTest::ignoreMessage(QtWarningMsg, "QtALH: First <script>err</script>");
+    w->alarmEngine().error("First <script>err</script>");
+    auto popup = w->findChild<QMessageBox*>(); QVERIFY(popup);
+    QCOMPARE(popup->textFormat(), Qt::PlainText);
+    QTest::ignoreMessage(QtWarningMsg, "QtALH: Second error");
+    w->alarmEngine().error("Second error");
+    QTRY_VERIFY(popup->informativeText().contains("1 additional message"));
+    popup->close();
+  }
+  void displayFilterReexpandsRootAfterAllClear() {
+    auto o = options(false); o.filter = 1; // active alarms only
+    auto doc = parseConfig("GROUP NULL root\nGROUP root sub\nCHANNEL sub pv\n");
+    auto w = std::make_unique<Window>(std::move(doc), o, false);
+    w->show();
+    auto tree = w->findChild<QTreeView*>("alarmTree"); QVERIFY(tree);
+    auto ch = w->document().channels()[0];
+    w->alarmEngine().event(ch, {0, 0, 0, 1, "0"});
+    w->alarmEngine().acknowledge(ch);
+    QTRY_COMPARE(tree->model()->rowCount(), 0);
+    // New alarm arrives: ROOT must reappear expanded so sub is immediately visible.
+    w->alarmEngine().event(ch, {3, 2, 2, 1, "2"});
+    QTRY_COMPARE(tree->model()->rowCount(), 1);
+    const auto rootIdx = tree->model()->index(0, 0);
+    QVERIFY(tree->isExpanded(rootIdx));
+  }
+  void searchLogsScansChronologicallyBeforeTruncating() {
+    QTemporaryDir dir;
+    auto writeDay = [&](const QString& date, const QString& stamp, const QString& tag) {
+      QFile f(dir.filePath("alarm." + date));
+      QVERIFY(f.open(QIODevice::WriteOnly));
+      f.write((stamp + " : pv " + tag + "\n").toUtf8());
+    };
+    writeDay("2026-09-10", "10-Sep-2026 12:00:00", "day1");
+    writeDay("2026-09-11", "11-Sep-2026 12:00:00", "day2");
+    writeDay("2026-09-12", "12-Sep-2026 12:00:00", "day3");
+    LogSearch req;
+    req.path = dir.filePath("alarm.2026-09-12"); // Selected file is the latest day.
+    req.from = QDateTime(QDate(2026, 9, 10), QTime(0, 0));
+    req.to = QDateTime(QDate(2026, 9, 12), QTime(23, 59));
+    req.maximumRecords = 2;
+    const auto result = searchLogs(req);
+    QVERIFY(result.truncated);
+    QCOMPARE(result.records, 2);
+    QVERIFY(result.text.contains("day1"));
+    QVERIFY(result.text.contains("day2"));
+    QVERIFY(!result.text.contains("day3"));
+  }
+  void runtimeOverridesListsAndRestoresEditedForcePv() {
+    auto doc = parseConfig("GROUP NULL root\nCHANNEL root pv\n");
+    auto w = std::make_unique<Window>(std::move(doc), options(false), false);
+    w->show();
+    auto group = w->findChild<QTreeView*>("groupContents"); QVERIFY(group);
+    group->setCurrentIndex(group->model()->index(0, 2));
+    actionNamed(w.get(), "Force Process Variable...")->trigger();
+    auto fpv = w->findChild<QDialog*>("forcePvDialog"); QVERIFY(fpv);
+    fpv->findChild<QLineEdit*>("forcePvName")->setText("gate:pv");
+    fpv->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Apply)->click();
+    actionNamed(w.get(), "Runtime Overrides...")->trigger();
+    auto overrides = w->findChild<QDialog*>("runtimeOverridesDialog"); QVERIFY(overrides);
+    auto table = overrides->findChild<QTableWidget*>("runtimeOverridesTable"); QVERIFY(table);
+    QTRY_VERIFY(table->rowCount() >= 1);
+    int forceRow = -1;
+    for (int r = 0; r < table->rowCount(); ++r)
+      if (table->item(r, 1)->text() == "Force PV edited") forceRow = r;
+    QVERIFY(forceRow >= 0);
+    table->selectRow(forceRow);
+    overrides->findChild<QPushButton*>("restoreOverrides")->click();
+    QTRY_COMPARE(w->document().channels()[0]->option("FORCEPV"), QString());
+  }
+  void commandRewriteEnvPrefixSubshellAndFontAliases() {
+    auto doc = parseConfig("GROUP NULL root\n"
+                           "$COMMAND EPICS_DISPLAY_PATH=/tmp medm -x a.adl & (medm -x b.adl)\n"
+                           "CHANNEL root pv\n$COMMAND exec /opt/site/bin/medm -x c.adl\n");
+    auto o = options(false);
+    o.font = "10x20";
+    auto w = std::make_unique<Window>(std::move(doc), o, false);
+    auto tree = w->findChild<QTreeView*>("alarmTree"); QVERIFY(tree);
+    auto rootTip = tree->model()->data(tree->model()->index(0, 5), Qt::ToolTipRole).toString();
+    rootTip.replace(QChar(0x00a0), ' ');
+    QVERIFY2(rootTip.contains("EPICS_DISPLAY_PATH=/tmp qtedm -x a.adl"), qPrintable(rootTip));
+    QVERIFY2(rootTip.contains("(qtedm -x b.adl)"), qPrintable(rootTip));
+    auto group = w->findChild<QTreeView*>("groupContents"); QVERIFY(group);
+    auto chanTip = group->model()->data(group->model()->index(0, 5), Qt::ToolTipRole).toString();
+    chanTip.replace(QChar(0x00a0), ' ');
+    QVERIFY2(chanTip.contains("exec /opt/site/bin/medm -x c.adl"), qPrintable(chanTip));
+    QWidget* runtimeBtn = nullptr;
+    for (auto widget : QApplication::topLevelWidgets())
+      if (widget->objectName() == "runtimeWindow")
+        runtimeBtn = widget->findChild<QWidget*>("runtimeAlarm");
+    QVERIFY(runtimeBtn);
+    QCOMPARE(runtimeBtn->font().pixelSize(), 20);
+    // Editor mode must not start AlarmSound even when -p is provided.
+    auto edOpt = options(true);
+    edOpt.sound = QFINDTESTDATA("alarm.ogg");
+    auto editor = std::make_unique<Window>(sample(), edOpt, false);
+    QVERIFY(!alarmSound(editor.get()));
+  }
   void lifecycle() {
     for (int i = 0; i < 20; ++i) {
       auto w = std::make_unique<Window>(sample(), options(false), false);

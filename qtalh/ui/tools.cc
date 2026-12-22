@@ -99,16 +99,42 @@ public:
   // Keyed by node, so selection and scrolling survive each update.
   void update(QVector<ActiveRow> next) {
     QSet<Node*> wanted;
+    wanted.reserve(next.size());
     for (const auto& row : next) wanted.insert(row.node);
-    for (int r = rows.size() - 1; r >= 0; --r)
-      if (!wanted.contains(rows[r].node)) {
-        beginRemoveRows({}, r, r);
-        rows.remove(r);
-        endRemoveRows();
+    // Count contiguous removal runs first; many scattered removals would force
+    // QSortFilterProxyModel to remap O(R) entries per run.
+    int removeRuns = 0;
+    for (int r = 0; r < rows.size(); ++r)
+      if (!wanted.contains(rows[r].node) && (r == 0 || wanted.contains(rows[r - 1].node)))
+        ++removeRuns;
+    if (removeRuns > 64) {
+      beginResetModel();
+      rows = std::move(next);
+      for (auto& row : rows) {
+        row.label = row.node->label();
+        row.group = groupPath(row.node);
       }
+      endResetModel();
+      return;
+    }
+    for (int r = rows.size() - 1; r >= 0;) {
+      if (wanted.contains(rows[r].node)) {
+        --r;
+        continue;
+      }
+      int first = r;
+      while (first > 0 && !wanted.contains(rows[first - 1].node))
+        --first;
+      beginRemoveRows({}, first, r);
+      rows.remove(first, r - first + 1);
+      endRemoveRows();
+      r = first - 1;
+    }
     QHash<Node*, int> present;
+    present.reserve(rows.size());
     for (int r = 0; r < rows.size(); ++r) present.insert(rows[r].node, r);
     QVector<ActiveRow> added;
+    QVector<int> changedRows;
     for (auto& row : next) {
       const auto found = present.constFind(row.node);
       if (found == present.cend()) {
@@ -119,8 +145,24 @@ public:
         auto& current = rows[*found];
         current.severity = row.severity; current.unack = row.unack; current.status = row.status;
         current.changed = row.changed; current.value = row.value;
-        emit dataChanged(index(*found, 0), index(*found, 6));
+        changedRows << *found;
       }
+    }
+    if (changedRows.size() > 64) {
+      const auto bounds = std::minmax_element(changedRows.cbegin(), changedRows.cend());
+      emit dataChanged(index(*bounds.first, 0), index(*bounds.second, 6));
+    } else if (!changedRows.isEmpty()) {
+      std::sort(changedRows.begin(), changedRows.end());
+      int first = changedRows[0], last = changedRows[0];
+      for (int i = 1; i < changedRows.size(); ++i) {
+        if (changedRows[i] == last + 1) {
+          last = changedRows[i];
+        } else {
+          emit dataChanged(index(first, 0), index(last, 6));
+          first = last = changedRows[i];
+        }
+      }
+      emit dataChanged(index(first, 0), index(last, 6));
     }
     if (added.isEmpty()) return;
     beginInsertRows({}, rows.size(), rows.size() + added.size() - 1);
@@ -744,13 +786,21 @@ void Window::showOverrides() {
     for (const auto& item : selected()) {
       Node* n = item.first;
       switch (item.second) {
-      case 0: engine->resetMask(n); break;
+      case 0:
+        engine->cancelNoAckTimer(n);
+        engine->resetMask(n);
+        engine->setSilenceCurrent(false);
+        break;
       case 1: engine->setBeep(n, configuredBeep.value(n, 1)); break;
       case 2: engine->setForceDisabled(n, false); break;
       case 3: engine->noAck(n, false); break;
       case 4: engine->unshelve(n); break;
       case 5:
         engine->setFacilityBeep(configuredBeepSeverity, true);
+        break;
+      case 7:
+        engine->configureForce(n, configuredForce.value(n), engine->state(n).forceDisabled);
+        forceEdited.remove(n);
         break;
       }
     }
@@ -857,12 +907,21 @@ void Window::refreshTools() {
                        severityName(configuredBeepSeverity)});
     for (auto n : doc.nodes()) {
       const auto& s = engine->state(n);
-      if (!n->group && s.mask.text() != n->mask.text())
+      if (!n->group && s.mask.bits != n->mask.bits)
         items.push_back({n, 0, "Mask", s.mask.text(), n->mask.text()});
       const int configured = configuredBeep.value(n, 1);
       if (s.beepThreshold != configured)
         items.push_back({n, 1, "Beep severity", severityName(s.beepThreshold), severityName(configured)});
       if (s.forceDisabled) items.push_back({n, 2, "Force PV disabled", "Disabled", "Enabled"});
+      if (forceEdited.contains(n)) {
+        const auto currentForce = n->option("FORCEPV");
+        QString initialForce;
+        for (const auto& d : configuredForce.value(n))
+          if (d.key == "FORCEPV") { initialForce = d.value; break; }
+        items.push_back({n, 7, "Force PV edited",
+                         currentForce.isEmpty() ? QString("Cleared") : currentForce,
+                         initialForce.isEmpty() ? QString("None") : initialForce});
+      }
       if (s.noAckUntil && (!n->parent || !engine->state(n->parent).noAckUntil))
         items.push_back({n, 3, "NoAck for one hour", "Active", "Off"});
       if (s.shelf.until)

@@ -69,8 +69,14 @@ void AnalyticsService::reset() {
 }
 void AnalyticsService::checkClock() {
   auto mono = monotonicNow(), utc = utcNow();
-  if (mono - lastMono > 5000 || qAbs((utc - lastUtc) - (mono - lastMono)) > 2500)
+  if (mono - lastMono > 5000 || qAbs((utc - lastUtc) - (mono - lastMono)) > 2500) {
     analytics.gap(lastMono, lastUtc);
+    // Re-baseline connected channels at the new clock so quiet DBE_ALARM
+    // channels do not stay unavailable and drop their next activation.
+    if (engine)
+      for (const auto& s : included())
+        analytics.observe({{}, s, ObservationCause::Suppression}, mono, utc);
+  }
   lastMono = mono;
   lastUtc = utc;
 }

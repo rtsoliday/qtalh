@@ -279,9 +279,10 @@ void saveAlarmSnapshotSdds(const QString& path, const Engine& engine) {
         {"ShelfReason", K::Text}, {"ShelfOperator", K::Text}}, {}};
     for (auto* node : engine.document.channels()) {
       const auto& s = engine.state(node); const auto channel = engine.channelUpdate(node);
+      const auto presented = engine.presentation(node);
       table.rows << Row{node->name, channel.path, channel.identity, node->parent ? Engine::channelPath(node->parent) : QString("/"),
           node->label(), s.description, s.value, s.status, statusName(s.status), s.severity, severityName(s.severity),
-          s.presentation.unack, s.unack, timeSeconds(s.changedAt), count(s.changedAt), s.initialized, channel.available,
+          presented.unack, s.unack, timeSeconds(s.changedAt), count(s.changedAt), s.initialized, channel.available,
           s.awaitingObservation, channel.communicationError, node->mask.text(), s.mask.text(),
           channel.cancelled, channel.disabled, channel.noAck, s.mask[AckT], s.mask[Log], channel.shelved,
           timeSeconds(s.shelf.until), count(s.shelf.until), s.shelf.reason, s.shelf.username};

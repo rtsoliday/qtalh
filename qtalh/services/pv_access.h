@@ -29,6 +29,7 @@ public:
   void cancelNumbers(const void*) override;
   bool hasNumber(const QString&, const void* owner = nullptr) const override;
   void prepare(const QString&) override;
+  void prepareAck(const QString&) override;
   bool canWrite(const QString&) const override;
   bool put(const QString&, double, WriteKind = WriteKind::Value) override;
   bool updatePending(const QString&, const void* owner = nullptr) const override;
@@ -40,8 +41,8 @@ public:
   // Seed each record's runtime ACKT from the configuration's transient masks.
   void setInitialAckT(const QString&, bool);
   void configureInitialAckT(const Document&);
-  static constexpr size_t MaximumPendingUpdates = 4096;
-  static constexpr size_t MaximumPendingUpdateBytes = 4 * 1024 * 1024;
+  static constexpr size_t MaximumPendingUpdates = 16384;
+  static constexpr size_t MaximumPendingUpdateBytes = 16 * 1024 * 1024;
   // Longer value text, alarm messages and diagnostics are truncated.
   static constexpr int MaximumUpdateTextLength = 4096;
   static constexpr size_t MaximumPendingWrites = 128;
@@ -82,12 +83,14 @@ private:
     double number = 0;
     bool haveNumber = false;
     std::function<void(QString)> text;
-    bool cancelled = false, prepared = false, connected = false;
+    bool cancelled = false, prepared = false, wantsPut = false, connected = false;
     qint64 connectionDeadline = 0;
     QString numericError;
     Event last;
     bool haveLast = false, haveObservation = false;
     bool awaitingUpdate = true; // As in ChannelAccess.
+    bool monitorBroken = false;
+    qint64 monitorRetryDeadline = 0;
     std::shared_ptr<Operations> ops;
     bool putBusy = false;
     Write sending{0, WriteKind::Value}; // The in-flight write while putBusy.

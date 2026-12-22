@@ -114,11 +114,18 @@ void Window::showLiveLog(bool alarm) {
       for (const auto& line : result.lines) {
         state->rows << line; state->bytes += line.toUtf8().size() + 1;
       }
-      int removed = 0;
-      while (state->rows.size() > LiveLogMaximumRecords || state->bytes > LiveLogMaximumBytes) {
-        state->bytes -= state->rows.front().toUtf8().size() + 1; state->rows.removeFirst(); ++removed;
+      int removedByCount = 0, removedByBytes = 0;
+      while (state->rows.size() > LiveLogMaximumRecords) {
+        state->bytes -= state->rows.front().toUtf8().size() + 1; state->rows.removeFirst(); ++removedByCount;
       }
-      if (result.reset || removed) text->setPlainText(state->rows.join('\n'));
+      while (state->bytes > LiveLogMaximumBytes && !state->rows.isEmpty()) {
+        state->bytes -= state->rows.front().toUtf8().size() + 1; state->rows.removeFirst(); ++removedByBytes;
+      }
+      const int removed = removedByCount + removedByBytes;
+      // QPlainTextEdit::maximumBlockCount already evicts lines above
+      // LiveLogMaximumRecords incrementally; only rebuild when reset or trimmed
+      // further by the byte budget.
+      if (result.reset || removedByBytes) text->setPlainText(state->rows.join('\n'));
       else if (!result.lines.isEmpty()) text->appendPlainText(result.lines.join('\n'));
       scroll->setValue(bottom ? scroll->maximum() : qMax(0, position - removed));
       state->followed = bottom ? scroll->value() : -1;

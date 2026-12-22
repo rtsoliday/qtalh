@@ -285,8 +285,10 @@ void Window::showAnalytics() {
   auto scope = new QComboBox;
   scope->setObjectName("analyticsScope");
   scope->addItem("Whole configuration", QString());
+  const bool includeChannels = doc.channels().size() <= 500;
   for (auto n : doc.nodes())
-    scope->addItem(Engine::channelPath(n), Engine::nodeIdentity(n));
+    if (n->group || includeChannels)
+      scope->addItem(Engine::channelPath(n), Engine::nodeIdentity(n));
   auto search = new QLineEdit;
   search->setObjectName("analyticsSearch");
   search->setPlaceholderText("Find channel or path");
@@ -409,6 +411,38 @@ void Window::showAnalytics() {
     q.chatterSeconds = chatterWindow->value();
     return q;
   };
+  auto tabDirty = std::make_shared<QVector<bool>>(4, true);
+  auto applyTab = [=](int t) {
+    if (t < 0 || t >= 4) return;
+    (*tabDirty)[t] = false;
+    auto table = tables[t];
+    const auto selectedId = table->currentIndex().data(Qt::UserRole).toString();
+    const int selectedColumn = qMax(0, table->currentIndex().column());
+    const int horizontalPosition = table->horizontalScrollBar()->value();
+    const int verticalPosition = table->verticalScrollBar()->value();
+    models[t]->replace(*report);
+    for (int i = 0; i < table->model()->rowCount(); ++i)
+      if (table->model()->index(i, 0).data(Qt::UserRole).toString() == selectedId) {
+        table->setCurrentIndex(table->model()->index(i, selectedColumn));
+        break;
+      }
+    if (!table->currentIndex().isValid() && table->model()->rowCount())
+      table->setCurrentIndex(table->model()->index(0, 0));
+    // Resetting the model and restoring selection can scroll the current cell into view.
+    // Complete the pending layout before restoring the operator's viewport.
+    table->doItemsLayout();
+    table->horizontalScrollBar()->setValue(horizontalPosition);
+    table->verticalScrollBar()->setValue(verticalPosition);
+    plots[t]->report = *report;
+    plots[t]->update();
+  };
+  connect(tabs, &QTabWidget::currentChanged, dialog, [=](int t) {
+    if (t >= 0 && t < 4 && (*tabDirty)[t]) applyTab(t);
+  });
+  QPointer<AnalyticsService> analyticsGuard = analytics.get();
+  connect(dialog, &QObject::destroyed, analytics.get(), [analyticsGuard] {
+    if (analyticsGuard) analyticsGuard->reportReady = {};
+  });
   QPointer<QDialog> guard = dialog;
   analytics->reportReady = [=](AnalyticsReport result) {
     if (!guard || !sameQuery(result.query, query()))
@@ -429,28 +463,8 @@ void Window::showAnalytics() {
       text += "\nOnly observed intervals are measured; connection/access failures and Cancel "
               "create gaps.";
     coverage->setText(text);
-    for (int t = 0; t < 4; ++t) {
-      auto table = tables[t];
-      const auto selectedId = table->currentIndex().data(Qt::UserRole).toString();
-      const int selectedColumn = qMax(0, table->currentIndex().column());
-      const int horizontalPosition = table->horizontalScrollBar()->value();
-      const int verticalPosition = table->verticalScrollBar()->value();
-      models[t]->replace(*report);
-      for (int i = 0; i < table->model()->rowCount(); ++i)
-        if (table->model()->index(i, 0).data(Qt::UserRole).toString() == selectedId) {
-          table->setCurrentIndex(table->model()->index(i, selectedColumn));
-          break;
-        }
-      if (!table->currentIndex().isValid() && table->model()->rowCount())
-        table->setCurrentIndex(table->model()->index(0, 0));
-      // Resetting the model and restoring selection can scroll the current cell into view.
-      // Complete the pending layout before restoring the operator's viewport.
-      table->doItemsLayout();
-      table->horizontalScrollBar()->setValue(horizontalPosition);
-      table->verticalScrollBar()->setValue(verticalPosition);
-      plots[t]->report = *report;
-      plots[t]->update();
-    }
+    for (int t = 0; t < 4; ++t) (*tabDirty)[t] = true;
+    applyTab(tabs->currentIndex());
   };
   auto showDetails = [=] {
     auto table = tables[tabs->currentIndex()];

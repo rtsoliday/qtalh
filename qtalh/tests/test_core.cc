@@ -5499,6 +5499,76 @@ $GUIDANCE https://example.invalid/guide
              QByteArray("\033[1m10-Sep-2026 12:00:00 service error\033[0m"));
     QVERIFY_THROWS_EXCEPTION(std::runtime_error, printerRecord("1 1 short", "bw"));
   }
+  void noAckReleaseDuringPendingUpdateRelatchesRepeatOutage() {
+    for (bool global : {false, true}) {
+      auto d = parseConfig("GROUP NULL root\nCHANNEL root pv --A--\n");
+      FakePv pv;
+      Engine e(d, {global}, &pv);
+      e.start();
+      auto n = d.channels()[0];
+      // Channel enters NOT_CONNECTED while NoAck is active, then reconnects
+      // (update pending) right as NoAck is released.
+      e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+      pv.pending.insert("pv");
+      e.setMask(n, Mask::parse("-----"));
+      QCOMPARE(e.state(n).severity, 4);
+      QCOMPARE(e.state(n).unack, 0);
+      QVERIFY(e.state(n).awaitingObservation);
+      // If the IOC disconnects again with the same status before delivering a
+      // normal sample, the repeated outage must still latch unack and beep.
+      pv.pending.clear();
+      e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+      QCOMPARE(e.state(n).unack, 4);
+      QVERIFY(e.audible());
+    }
+  }
+  void disableReleaseDuringPendingUpdateDefersSeverityPv() {
+    for (int postSeverity : {0, 2}) {
+      auto d = parseConfig("GROUP NULL root\nCHANNEL root pv -D---\n$SEVRPV output\n");
+      FakePv pv;
+      Engine e(d, {true}, &pv);
+      e.start();
+      auto n = d.channels()[0];
+      e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+      pv.writes.clear();
+      pv.pending.insert("pv");
+      e.setMask(n, Mask::parse("-----"));
+      // Must NOT emit a momentary 0 (NO_ALARM) blip before the pending event arrives.
+      QVERIFY(pv.writes.isEmpty());
+      pv.pending.clear();
+      e.event(n, {postSeverity ? 3 : 0, postSeverity, postSeverity, 1, "v"});
+      QCOMPARE(pv.writes.size(), 1);
+      QCOMPARE(pv.writes[0].name, QString("output"));
+      QCOMPARE(pv.writes[0].kind, WriteKind::Severity);
+      QCOMPARE(pv.writes[0].value, double(postSeverity));
+    }
+  }
+  void writeCheckedConfigRejectsWhitespaceNames() {
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n");
+    d.channels()[0]->name = "pv D";
+    QVERIFY_THROWS_EXCEPTION(ParseError, writeCheckedConfig(d, ConfigText::Edit));
+    d.channels()[0]->name = "pv";
+    d.root->name = "bad name";
+    QVERIFY_THROWS_EXCEPTION(ParseError, writeCheckedConfig(d, ConfigText::Edit));
+  }
+  void beepSeverityIgnoresNoAlarmAndCalcNanSubscribesAsPv() {
+    auto d = parseConfig("$BEEPSEVERITY NO_ALARM\nGROUP NULL root\nCHANNEL root pv\n"
+                         "$FORCEPV CALC D 1 0\n$FORCEPV_CALC A\n$FORCEPV_CALC_A nan\n");
+    QCOMPARE(d.beepSeverity, 1);
+    FakePv pv;
+    Engine e(d, {}, &pv);
+    e.start();
+    // "nan" is not a finite numeric constant, so it must be subscribed as a PV name.
+    QVERIFY(pv.numbers.contains("nan"));
+    // HP Color INVALID uses magenta (\033&v5S) per alh/printer.h.
+    QByteArray invalid = "1 1 " + QByteArray("10-Sep-2026 12:00:00").leftJustified(21, ' ') +
+                         QByteArray("pv").leftJustified(29, ' ') +
+                         QByteArray("INVALID").leftJustified(13, ' ') +
+                         QByteArray("INVALID").leftJustified(17, ' ') +
+                         QByteArray("MAJOR").leftJustified(13, ' ') +
+                         QByteArray("MAJOR").leftJustified(17, ' ') + "0.0";
+    QVERIFY(printerRecord(invalid, "hp_color").startsWith("\033&v5S"));
+  }
   void tenThousandChannels() {
     QString text = "GROUP NULL large\n";
     for (int i = 0; i < 10000; ++i)

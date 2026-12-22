@@ -62,7 +62,9 @@ test-$(1): $(OBJ_DIR)/test_$(1).exe
 	@QT_QPA_PLATFORM=offscreen QT_QPA_FONTDIR="$(QT_QPA_FONTDIR)" $(OBJ_DIR)/test_$(1).exe -o $(OBJ_DIR)/test-artifacts/$(1).txt,txt; result=$$$$?; cat $(OBJ_DIR)/test-artifacts/$(1).txt; exit $$$$result
 endef
 $(foreach test,$(TESTS),$(eval $(call test_rules,$(test))))
-$(addprefix $(OBJ_DIR)/tests/test_,$(addsuffix .obj,$(TESTS))): CPPFLAGS += -DTEST_OUTPUT='"$(abspath $(OBJ_DIR)/test-artifacts)"' -DEPICS_TEST_BIN='"$(EPICS_BASE)/bin/$(EPICS_HOST_ARCH)"' -DTEST_BIN_DIR='"$(abspath $(BIN_DIR))"'
+TEST_OUTPUT_DIR := $(call win_path,$(abspath $(OBJ_DIR)/test-artifacts))
+TEST_BIN_ABS := $(call win_path,$(abspath $(BIN_DIR)))
+$(addprefix $(OBJ_DIR)/tests/test_,$(addsuffix .obj,$(TESTS))): CPPFLAGS += -DTEST_OUTPUT='"$(TEST_OUTPUT_DIR)"' -DEPICS_TEST_BIN='"$(EPICS_BASE)/bin/$(EPICS_HOST_ARCH)"' -DTEST_BIN_DIR='"$(TEST_BIN_ABS)"'
 test: all $(addprefix test-,$(TESTS)) test-ui-motif
 test-visual:
 	@echo "Visual comparisons require Motif ALH and X11 on Linux/macOS."
@@ -75,7 +77,7 @@ benchmark-cpu: $(OBJ_DIR)/benchmark_cpu.exe
 	QT_QPA_PLATFORM=offscreen $< 10000 filtered 10
 	QT_QPA_PLATFORM=offscreen $< 10000 runtime 10
 $(OBJ_DIR)/tests/test_visual.obj: $(OBJ_DIR)/test_visual.moc
-$(OBJ_DIR)/tests/test_visual.obj: CPPFLAGS += -DTEST_OUTPUT='"$(abspath $(OBJ_DIR)/test-artifacts)"'
+$(OBJ_DIR)/tests/test_visual.obj: CPPFLAGS += -DTEST_OUTPUT='"$(TEST_OUTPUT_DIR)"'
 $(OBJ_DIR)/test_visual.exe: $(OBJECTS) $(OBJ_DIR)/tests/test_visual.obj
 	$(LINKEXE) $(LDFLAGS) /OUT:$@ $(filter %.$(OBJEXT),$^) $(LIBS) $(QT_TEST_LIBS)
 .PHONY: test-gallery test-ui-fusion test-ui-motif
@@ -104,9 +106,9 @@ $(OBJ_DIR)/tests/%.o: tests/%.cc $(BUILD_FILES)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(INCLUDES) $(QT_CFLAGS) $(call qt_cflags,Test) $(CXXFLAGS) -MMD -MP -c $< -o $@
 $(OBJ_DIR)/qtalh_printer: $(OBJ_DIR)/printer_main.o $(OBJ_DIR)/services/ipc.o
-	$(CXX) $(LDFLAGS) -o $@ $^ $(call qt_libs,Core Network)
+	$(CXX) $(LDFLAGS) -o $@ $(filter %.$(OBJEXT),$^) $(call qt_libs,Core Network) $(LDLIBS)
 $(OBJ_DIR)/qtalh_DB: $(OBJ_DIR)/database_main.o $(OBJ_DIR)/services/ipc.o
-	$(CXX) $(LDFLAGS) -o $@ $^ $(call qt_libs,Core) $(RPC_LIBS)
+	$(CXX) $(LDFLAGS) -o $@ $(filter %.$(OBJEXT),$^) $(call qt_libs,Core) $(RPC_LIBS) $(LDLIBS)
 $(OBJ_DIR)/test_core.moc: tests/test_core.cc
 	@mkdir -p $(OBJ_DIR)
 	$(MOC) $(INCLUDES) $(QT_CFLAGS) $< -o $@
@@ -222,7 +224,7 @@ benchmark-cpu: $(OBJ_DIR)/benchmark_cpu
 	QT_QPA_PLATFORM=offscreen $(OBJ_DIR)/benchmark_cpu 10000 runtime 10
 endif
 
-CLEAN_DIRS = O.$(OS)-$(ARCH)-qt5 O.$(OS)-$(ARCH)-qt6
+CLEAN_DIRS = O.$(OS)-$(ARCH)-qt5 O.$(OS)-$(ARCH)-qt6 O.$(OS)-$(ARCH)-qt5-dev O.$(OS)-$(ARCH)-qt6-dev
 EXTRA_CXX_OBJ_DEPS = $(HEADERS)
 EXTRA_CXXFLAGS = $(INCLUDES) $(QT_CFLAGS) $(RPC_CFLAGS)
 qtalh_OBJS = $(OBJECTS) $(if $(filter Windows,$(OS)),$(OBJ_DIR)/main.obj)

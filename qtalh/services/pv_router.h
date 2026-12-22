@@ -15,6 +15,7 @@ public:
   void cancelNumbers(const void*) override;
   bool hasNumber(const QString&, const void* owner = nullptr) const override;
   void prepare(const QString&) override;
+  void prepareAck(const QString&) override;
   bool canWrite(const QString&) const override;
   bool put(const QString&, double, WriteKind = WriteKind::Value) override;
   bool updatePending(const QString&, const void* owner = nullptr) const override;

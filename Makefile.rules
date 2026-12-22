@@ -81,6 +81,7 @@ NM ?= nm
 # GNU nm prefixes undefined symbols with U; Apple nm -u prints just the name.
 epics_readline = $(if $(shell $(NM) -u "$(1)/libCom.a" 2>/dev/null | awk '$$NF ~ /^_?(readline|rl_readline_name)$$/ { print; exit }'),$(EPICS_READLINE_LINK_LIBS))
 epics_rpath = $(if $(filter %.$(EPICS_SHARED_EXT),$(1)),-Wl$(build_comma)-rpath$(build_comma)$(2))
+win_path = $(if $(filter Windows,$(OS)),$(or $(shell cygpath -m '$(1)' 2>/dev/null),$(1)),$(1))
 
 # A recognized build environment takes precedence over a mounted site tree.
 ifeq ($(OS),Linux)
@@ -766,7 +767,7 @@ qt_modules = $(sort $(1) Core $(if $(filter Widgets PrintSupport Multimedia,$(1)
 QT_DEFINE_Test = QT_TESTLIB_LIB
 qt_define = $(or $(QT_DEFINE_$(1)),QT_$(shell echo $(1) | tr '[:lower:]' '[:upper:]')_LIB)
 qt_cflags = $(shell $(PKG_CONFIG) --cflags $(addprefix Qt$(QT_VERSION),$(1)))
-qt_libs = $(shell $(PKG_CONFIG) --libs $(addprefix Qt$(QT_VERSION),$(1)))
+qt_libs = $(QT_PKG_RPATH) $(shell $(PKG_CONFIG) --libs $(addprefix Qt$(QT_VERSION),$(1)))
 
 ifneq ($(strip $(QT_MODULES)),)
 ifeq ($(OS),Windows)
@@ -813,6 +814,24 @@ else
   ifeq ($(strip $(QT_VERSION)),)
     QT_VERSION := 5
     HAVE_QT := $(shell $(PKG_CONFIG) --exists $(QT_PACKAGES) 2>/dev/null && echo 1)
+    ifeq ($(OS),Linux)
+      ifeq ($(HAVE_QT),)
+        ifneq ($(strip $(QMAKE5)),)
+          QT_QMAKE_VERSION := $(shell $(QMAKE5) -query QT_VERSION 2>/dev/null)
+          QT_QMAKE_MAJOR := $(firstword $(subst ., ,$(QT_QMAKE_VERSION)))
+          QT_HEADERS := $(shell $(QMAKE5) -query QT_INSTALL_HEADERS 2>/dev/null)
+          QT_LIBRARY_DIR := $(shell $(QMAKE5) -query QT_INSTALL_LIBS 2>/dev/null)
+          QT_MISSING_MODULES := $(foreach mod,$(QT_MODULES),$(if $(and $(wildcard $(QT_HEADERS)/Qt$(mod)/Qt$(mod)),$(wildcard $(QT_LIBRARY_DIR)/libQt5$(mod).so)),,$(mod)))
+          ifneq ($(and $(filter 5,$(QT_QMAKE_MAJOR)),$(if $(strip $(QT_MISSING_MODULES)),,1)),)
+            HAVE_QT := 1
+            QT_USE_QMAKE := 1
+            QT_TOOL_DIRS := $(shell $(QMAKE5) -query QT_HOST_LIBEXECS 2>/dev/null) $(shell $(QMAKE5) -query QT_HOST_BINS 2>/dev/null)
+            qt_cflags = -I$(QT_HEADERS) $(foreach mod,$(call qt_modules,$(1)),-I$(QT_HEADERS)/Qt$(mod) -D$(call qt_define,$(mod)))
+            qt_libs = -L$(QT_LIBRARY_DIR) -Wl,-rpath,$(QT_LIBRARY_DIR) $(foreach mod,$(call qt_modules,$(1)),-lQt5$(mod))
+          endif
+        endif
+      endif
+    endif
   endif
   ifeq ($(QT_VERSION),5)
     ifeq ($(QT_USE_QMAKE),1)
@@ -823,6 +842,8 @@ else
   endif
   ifneq ($(QT_USE_QMAKE),1)
     QT_TOOL_DIRS := $(shell $(PKG_CONFIG) --variable=libexecdir Qt$(QT_VERSION)Core 2>/dev/null) $(shell $(PKG_CONFIG) --variable=host_bins Qt$(QT_VERSION)Core 2>/dev/null) $(shell $(PKG_CONFIG) --variable=bindir Qt$(QT_VERSION)Core 2>/dev/null)
+    QT_PKG_LIBDIR := $(strip $(shell $(PKG_CONFIG) --variable=libdir Qt$(QT_VERSION)Core 2>/dev/null))
+    QT_PKG_RPATH := $(if $(and $(QT_PKG_LIBDIR),$(filter-out /usr/lib /usr/lib64 /lib /lib64 /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu,$(QT_PKG_LIBDIR))),-Wl$(build_comma)-rpath$(build_comma)$(QT_PKG_LIBDIR))
   endif
   QT_TOOL_DIRS += /opt/local/libexec/qt$(QT_VERSION)/libexec /opt/local/libexec/qt$(QT_VERSION)/bin /usr/lib64/qt$(QT_VERSION)/libexec /usr/lib/qt$(QT_VERSION)/libexec /usr/lib/qt$(QT_VERSION)/bin
   QT_TOOL_MOC := $(firstword $(wildcard $(addsuffix /moc,$(QT_TOOL_DIRS))))

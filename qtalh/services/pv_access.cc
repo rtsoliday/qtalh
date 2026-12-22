@@ -24,6 +24,7 @@
 #pragma GCC diagnostic pop
 #endif
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <mutex>
 #include <QPointer>
@@ -344,6 +345,12 @@ struct GetRequester final : pva::ChannelGetRequester {
 pvd::PVStructure::shared_pointer request(const char* text) {
   return pvd::CreateRequest::create()->createRequest(text);
 }
+// Normalize "pva://" scheme casing so PVA://foo and pva://foo share channels
+// and acknowledgement records, matching Engine::acknowledgementIdentity().
+QString canonicalPvaName(const QString& name) {
+  return isPvaName(name) && !name.startsWith(QLatin1String("pva://"))
+      ? QLatin1String("pva://") + name.mid(6) : name;
+}
 } // namespace
 
 PvAccess::PvAccess(EngineOptions o, QObject* parent)
@@ -369,7 +376,8 @@ size_t PvAccess::pendingUpdateBytes() const {
   std::lock_guard<std::mutex> guard(inbox->lock);
   return inbox->bytes;
 }
-size_t PvAccess::pendingWriteCount(const QString& name) const {
+size_t PvAccess::pendingWriteCount(const QString& rawName) const {
+  const auto name = canonicalPvaName(rawName);
   size_t n = 0;
   for (auto c : channelsByName.value(name)) n += c->puts.size();
   return n;
@@ -532,6 +540,9 @@ void PvAccess::sendPut(Channel* c) {
         array->putFrom<double>(pvd::freeze(one));
         bits->set(static_cast<pvd::uint32>(array->getFieldOffset()));
       } else if (auto index = data->getSubField<pvd::PVInt>("value.index")) {
+        if (!std::isfinite(v) || v < double(std::numeric_limits<pvd::int32>::min()) ||
+            v > double(std::numeric_limits<pvd::int32>::max()))
+          throw std::runtime_error("enum index out of range");
         index->put(static_cast<pvd::int32>(v));
         bits->set(static_cast<pvd::uint32>(index->getFieldOffset()));
       } else {
@@ -553,7 +564,8 @@ void PvAccess::sendPut(Channel* c) {
     }
   }
 }
-void PvAccess::monitor(const QString& n, std::function<void(Event)> callback, const void* tag) {
+void PvAccess::monitor(const QString& rawName, std::function<void(Event)> callback, const void* tag) {
+  const auto n = canonicalPvaName(rawName);
   Channel* c = nullptr;
   // All observers of one name share an ordered alarm stream. Independent
   // subscription queues could replay an old transition after local ACKS was
@@ -572,11 +584,15 @@ void PvAccess::monitor(const QString& n, std::function<void(Event)> callback, co
   const auto id = c->id;
   const auto previous = c->observers.constFind(tag);
   const bool needsInitial = previous == c->observers.cend() || previous->cancelled || !previous->delivered;
+  const bool wasCancelled = c->cancelled;
   const auto revision = ++nextId;
   c->observers[tag] = {std::move(callback), revision, false, !needsInitial};
   c->cancelled = false;
   c->alarm = [this, id](Event event) { deliverAlarm(id, std::move(event)); };
-  if (!c->connected)
+  // Re-arm startup deadline on first creation or un-cancel, not when adding a
+  // second observer to an already-disconnected shared channel that has already
+  // reported NOT_CONNECTED.
+  if (!c->connected && (wasCancelled || (!c->haveObservation && !c->connectionDeadline)))
     c->connectionDeadline = monotonicNow() + 1000;
   noteDeadline(c);
   // A monitor recreated after Cancel delivers a fresh initial sample.
@@ -615,13 +631,14 @@ void PvAccess::deliverAlarm(quint64 id, Event event) {
     if (!self) return;
   }
 }
-void PvAccess::text(const QString& name, std::function<void(QString)> callback) {
-  auto c = add(name);
+void PvAccess::text(const QString& rawName, std::function<void(QString)> callback) {
+  auto c = add(canonicalPvaName(rawName));
   if (!c) return;
   c->text = std::move(callback);
   subscribe(c);
 }
-void PvAccess::number(const QString& n, std::function<void(double)> callback, const void* tag) {
+void PvAccess::number(const QString& rawName, std::function<void(double)> callback, const void* tag) {
+  const auto n = canonicalPvaName(rawName);
   // Inputs reading the same PV share its channel and monitor.
   for (auto c : channelsByName.value(n))
     if (!c->numbers.empty() && !c->cancelled) {
@@ -654,20 +671,32 @@ void PvAccess::number(const QString& n, std::function<void(double)> callback, co
   c->numbers.push_back({tag, std::move(callback), ++nextId});
   subscribe(c);
 }
-void PvAccess::prepare(const QString& n) {
+void PvAccess::prepare(const QString& rawName) {
+  const auto n = canonicalPvaName(rawName);
   for (auto c : channelsByName.value(n))
     if (!c->cancelled) {
-      c->prepared = true;
+      c->prepared = c->wantsPut = true;
       ensurePut(c);
       return;
     }
   auto c = add(n);
   if (!c) return;
-  c->prepared = true;
+  c->prepared = c->wantsPut = true;
   ensurePut(c);
 }
-void PvAccess::setInitialAckT(const QString& n, bool v) {
-  records[n].ackt = v;
+void PvAccess::prepareAck(const QString& rawName) {
+  const auto n = canonicalPvaName(rawName);
+  for (auto c : channelsByName.value(n))
+    if (!c->cancelled) {
+      c->prepared = true;
+      return;
+    }
+  auto c = add(n);
+  if (!c) return;
+  c->prepared = true;
+}
+void PvAccess::setInitialAckT(const QString& rawName, bool v) {
+  records[canonicalPvaName(rawName)].ackt = v;
 }
 void PvAccess::configureInitialAckT(const Document& document) {
   // Subgroups before direct channels, as ChannelAccess::configureInitialAckT.
@@ -680,7 +709,8 @@ void PvAccess::configureInitialAckT(const Document& document) {
   };
   visit(document.root.get());
 }
-bool PvAccess::canWrite(const QString& name) const {
+bool PvAccess::canWrite(const QString& rawName) const {
+  const auto name = canonicalPvaName(rawName);
   if (options.passive)
     return false;
   for (auto c : channelsByName.value(name))
@@ -688,14 +718,16 @@ bool PvAccess::canWrite(const QString& name) const {
       return true;
   return false;
 }
-bool PvAccess::hasNumber(const QString& name, const void* tag) const {
+bool PvAccess::hasNumber(const QString& rawName, const void* tag) const {
+  const auto name = canonicalPvaName(rawName);
   for (auto c : channelsByName.value(name))
     if (!c->cancelled && c->haveNumber &&
         std::any_of(c->numbers.begin(), c->numbers.end(), [&](const auto& n) { return n.tag == tag; }))
       return true;
   return false;
 }
-bool PvAccess::updatePending(const QString& name, const void* tag) const {
+bool PvAccess::updatePending(const QString& rawName, const void* tag) const {
+  const auto name = canonicalPvaName(rawName);
   for (auto c : channelsByName.value(name)) {
     const auto observer = c->observers.constFind(tag);
     if (!c->alarm || c->cancelled || observer == c->observers.cend() || observer->cancelled)
@@ -706,7 +738,8 @@ bool PvAccess::updatePending(const QString& name, const void* tag) const {
   }
   return false;
 }
-bool PvAccess::put(const QString& n, double v, WriteKind kind) {
+bool PvAccess::put(const QString& rawName, double v, WriteKind kind) {
+  const auto n = canonicalPvaName(rawName);
   if (options.debug)
     debugLog(true, "PVA", QString("put %1 value=%2 kind=%3%4").arg(n).arg(v, 0, 'g', 17)
         .arg(int(kind)).arg(options.passive ? " blocked (passive)" : ""));
@@ -781,7 +814,8 @@ bool PvAccess::put(const QString& n, double v, WriteKind kind) {
   }
   return false;
 }
-void PvAccess::cancel(const QString& n, const void* tag) {
+void PvAccess::cancel(const QString& rawName, const void* tag) {
+  const auto n = canonicalPvaName(rawName);
   for (auto c : channelsByName.value(n))
     if (c->alarm) {
       bool active = false;
@@ -793,6 +827,8 @@ void PvAccess::cancel(const QString& n, const void* tag) {
       if (!active) {
         c->haveLast = c->haveObservation = false;
         c->awaitingUpdate = true;
+        c->monitorBroken = false;
+        c->monitorRetryDeadline = 0;
         c->ops->stopMonitor();
       }
     }
@@ -854,6 +890,9 @@ void PvAccess::noteDeadline(const Channel* c) {
   qint64 deadline = c->cancelled || !c->connectionDeadline
       ? 0 : qMax(c->connectionDeadline, connectionQuietUntil);
   if (c->putDeadline && (!deadline || c->putDeadline < deadline)) deadline = c->putDeadline;
+  if (!c->cancelled && c->monitorBroken && c->connected && c->monitorRetryDeadline &&
+      (!deadline || c->monitorRetryDeadline < deadline))
+    deadline = c->monitorRetryDeadline;
   if (!deadline || (nextDeadline && deadline >= nextDeadline))
     return;
   nextDeadline = deadline;
@@ -871,8 +910,23 @@ void PvAccess::checkDeadlines() {
   // which no other PV made its first connection.
   QVector<quint64> expired;
   QVector<quint64> writes;
-  for (auto& c : channels)
+  QVector<quint64> monitorRetries;
+  for (auto& c : channels) {
     if (c->putDeadline && now >= c->putDeadline) writes << c->id;
+    if (!c->cancelled && c->monitorBroken && c->connected &&
+        c->monitorRetryDeadline && now >= c->monitorRetryDeadline)
+      monitorRetries << c->id;
+  }
+  for (auto id : monitorRetries)
+    if (auto c = channelsById.value(id)) {
+      c->monitorRetryDeadline = 0;
+      if (!c->cancelled && c->monitorBroken && c->connected) {
+        c->ops->stopMonitor();
+        c->monitorBroken = false;
+        c->awaitingUpdate = true;
+        subscribe(c);
+      }
+    }
   for (auto id : writes)
     if (auto c = channelsById.value(id)) {
       c->putDeadline = 0;
@@ -937,6 +991,9 @@ void PvAccess::publishRecords() {
 void PvAccess::connected(Channel* c) {
   debugLog(options.debug, "PVA", c->name + " connected");
   c->connected = c->awaitingUpdate = true;
+  // Discard any stale NOT_CONNECTED cached while offline so a newly un-cancelled
+  // observer waits for the fresh post-reconnect sample instead of replaying it.
+  c->haveObservation = false;
   if (c->connectionDeadline) {
     c->connectionDeadline = 0;
     connectionQuietUntil = monotonicNow() + 1000;
@@ -944,8 +1001,18 @@ void PvAccess::connected(Channel* c) {
   writeUnavailable.remove(c->name);
   const auto id = c->id;
   QPointer<PvAccess> self(this);
-  if (c->prepared)
+  if (c->wantsPut)
     ensurePut(c);
+  if (!self) return;
+  if (!(c = channelsById.value(id)))
+    return;
+  if (!c->cancelled && (c->monitorBroken || !c->ops->monitor) &&
+      (c->alarm || !c->numbers.empty() || c->text)) {
+    c->ops->stopMonitor();
+    c->monitorBroken = false;
+    c->monitorRetryDeadline = 0;
+    subscribe(c);
+  }
   if (!self) return;
   if (!(c = channelsById.value(id)))
     return;
@@ -981,7 +1048,12 @@ void PvAccess::disconnected(Channel* c) {
 void PvAccess::monitorFailed(Channel* c, const QString& message) {
   if (c->cancelled)
     return;
-  c->haveLast = c->awaitingUpdate = false;
+  c->haveLast = c->haveObservation = c->awaitingUpdate = false;
+  c->monitorBroken = true;
+  if (c->connected) {
+    c->monitorRetryDeadline = monotonicNow() + 2000;
+    noteDeadline(c);
+  }
   const auto id = c->id;
   QPointer<PvAccess> self(this);
   if (const auto callback = c->alarm)
@@ -997,6 +1069,8 @@ void PvAccess::monitorFailed(Channel* c, const QString& message) {
 void PvAccess::sample(Channel* c, const Sample& s) {
   if (c->cancelled || !c->connected)
     return;
+  c->monitorBroken = false;
+  c->monitorRetryDeadline = 0;
   if (const auto callback = c->text) {
     callback(s.text);
     return;
@@ -1130,7 +1204,7 @@ void PvAccess::resumeChannels() {
   restartScheduled = false;
   // Large configurations must not reproduce the overflow by reconnecting all
   // channels in one GUI turn. Leave time to drain connection/initial events.
-  for (int i = 0; i < 64 && !restarting.empty() && pendingUpdateCount() < 256; ++i) {
+  for (int i = 0; i < 256 && !restarting.empty() && pendingUpdateCount() < 1024; ++i) {
     const auto id = restarting.front();
     restarting.pop_front();
     auto c = channelsById.value(id);
@@ -1148,15 +1222,27 @@ void PvAccess::resumeChannels() {
 }
 void PvAccess::drain() {
   QPointer<PvAccess> self(this);
+  const auto inboxRef = inbox;
+  struct ScheduleGuard {
+    std::shared_ptr<Inbox> inbox;
+    QPointer<PvAccess> self;
+    ~ScheduleGuard() {
+      std::lock_guard<std::mutex> guard(inbox->lock);
+      if (!self || (inbox->updates.empty() && !inbox->overflow))
+        inbox->scheduled = false;
+      else
+        QMetaObject::invokeMethod(self.data(), [p = self.data()] { p->drain(); }, Qt::QueuedConnection);
+    }
+  } scheduleGuard{inboxRef, self};
   std::vector<Inbox::Update> updates;
   bool overflow;
   {
-    std::lock_guard<std::mutex> guard(inbox->lock);
-    overflow = inbox->overflow;
-    for (int i = 0; i < 256 && !inbox->updates.empty(); ++i) {
-      inbox->bytes -= Inbox::cost(inbox->updates.front());
-      updates.push_back(std::move(inbox->updates.front()));
-      inbox->updates.pop_front();
+    std::lock_guard<std::mutex> guard(inboxRef->lock);
+    overflow = inboxRef->overflow;
+    for (int i = 0; i < 256 && !inboxRef->updates.empty(); ++i) {
+      inboxRef->bytes -= Inbox::cost(inboxRef->updates.front());
+      updates.push_back(std::move(inboxRef->updates.front()));
+      inboxRef->updates.pop_front();
     }
   }
   if (overflow) recoverInbox();
@@ -1171,7 +1257,13 @@ void PvAccess::drain() {
       if (u.kind == Update::GetReady && !ops.requested) {
         // One get per item: a reconnect must not answer this field twice.
         ops.requested = true;
-        ops.get->get();
+        try {
+          ops.get->get();
+        } catch (const std::exception&) {
+          ops.answered = true;
+          if (--read->pending == 0)
+            QTimer::singleShot(0, this, [this, id = read->id] { finishRead(id); });
+        }
       } else if (u.kind == Update::GetDone && !ops.answered) {
         ops.answered = true;
         if (u.ok)
@@ -1242,13 +1334,6 @@ void PvAccess::drain() {
       break;
     }
     if (!self) return;
-  }
-  {
-    std::lock_guard<std::mutex> guard(inbox->lock);
-    if (inbox->updates.empty() && !inbox->overflow)
-      inbox->scheduled = false;
-    else
-      QMetaObject::invokeMethod(this, [this] { drain(); }, Qt::QueuedConnection);
   }
 }
 } // namespace alh

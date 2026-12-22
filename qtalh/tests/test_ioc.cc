@@ -15,7 +15,30 @@ namespace alh {
 // normal copied callback queue and dispatch path; no production injection API.
 struct ChannelAccessTestAccess {
   static int channelCount(const ChannelAccess& ca) { return int(ca.channels.size()); }
+  static bool flushPending(const ChannelAccess& ca) { return ca.flushPending; }
   static void stopPollingTimer(ChannelAccess& ca) { ca.timer.stop(); }
+  static bool injectAlarmData(ChannelAccess& ca, const QString& name) {
+    for (auto c : ca.channelsByName.value(name))
+      if (c->alarm && !c->cancelled) {
+        dbr_stsack_string data{};
+        data.status = 0;
+        data.severity = 0;
+        data.acks = 0;
+        data.ackt = 1;
+        strcpy(data.value, "0");
+        event_handler_args args{};
+        args.usr = c;
+        args.chid = c->id;
+        args.type = DBR_STSACK_STRING;
+        args.count = 1;
+        args.status = ECA_NORMAL;
+        args.dbr = &data;
+        ChannelAccess::update(args);
+        ca.dispatch();
+        return true;
+      }
+    return false;
+  }
   static bool failAlarm(ChannelAccess& ca, const QString& name, int status) {
     for (auto c : ca.channelsByName.value(name))
       if (c->alarm && !c->cancelled) {
@@ -2363,6 +2386,20 @@ private slots:
     QCOMPARE(a.severity, 0);
     QVERIFY(pv.put(name, 0));
     QTRY_COMPARE(b.severity, 0);
+  }
+  void coalescedFlushAndDisconnectedUpdateNotNoReadAccess() {
+    ChannelAccess ca;
+    QVector<Event> events;
+    // Monitor a nonexistent PV: flush is coalesced until the event loop or poll().
+    const QString missing = prefix + "definitely_missing_h2_h3";
+    ca.monitor(missing, [&](Event e) { events << e; });
+    QVERIFY(ChannelAccessTestAccess::flushPending(ca));
+    ca.poll();
+    QVERIFY(!ChannelAccessTestAccess::flushPending(ca));
+    // If a data callback is dispatched while ca_state != cs_conn, updated()
+    // must ignore it instead of emitting a spurious NO_READ_ACCESS error.
+    QVERIFY(ChannelAccessTestAccess::injectAlarmData(ca, missing));
+    QVERIFY(events.isEmpty());
   }
   void cleanupTestCase() {
     ioc.kill();

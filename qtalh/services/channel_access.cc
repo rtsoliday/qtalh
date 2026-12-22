@@ -5,7 +5,9 @@
 #include <db_access.h>
 #include <QCoreApplication>
 #include <QPointer>
+#include <QScopedValueRollback>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 namespace alh {
@@ -77,9 +79,13 @@ ChannelAccess::ChannelAccess(EngineOptions o, QObject* parent) : QObject(parent)
   timer.setInterval(100);
   connect(&timer, &QTimer::timeout, this, [this] { poll(); });
   timer.start();
+  flushTimer.setSingleShot(true);
+  connect(&flushTimer, &QTimer::timeout, this, [this] { flush(); });
 }
 ChannelAccess::~ChannelAccess() {
   timer.stop();
+  flushTimer.stop();
+  flushPending = false;
   clear();
   contexts.removeAll(this);
   if (!contexts.isEmpty()) {
@@ -95,13 +101,26 @@ ChannelAccess::~ChannelAccess() {
     }
     sockets.clear();
   }
+  qDeleteAll(sockets);
+  sockets.clear();
   if (active && contexts.isEmpty()) {
     ca_add_fd_registration(nullptr, nullptr);
     ca_context_destroy();
     caDescriptors.clear();
   }
   active = false;
-  qDeleteAll(sockets);
+}
+void ChannelAccess::scheduleFlush() {
+  if (!active || flushPending)
+    return;
+  flushPending = true;
+  flushTimer.start(0);
+}
+void ChannelAccess::flush() {
+  flushPending = false;
+  flushTimer.stop();
+  if (active)
+    ca_flush_io();
 }
 void ChannelAccess::report(int status, const QString& context) {
   if (status != ECA_NORMAL)
@@ -214,7 +233,7 @@ void ChannelAccess::monitor(const QString& n, std::function<void(Event)> callbac
     c->connectionDeadline = monotonicNow() + 1000;
   noteDeadline(c);
   subscribe(c);
-  ca_flush_io();
+  scheduleFlush();
 }
 void ChannelAccess::text(const QString& name, std::function<void(QString)> callback) {
   auto c = add(name);
@@ -222,7 +241,7 @@ void ChannelAccess::text(const QString& name, std::function<void(QString)> callb
     return;
   c->text = std::move(callback);
   subscribe(c);
-  ca_flush_io();
+  scheduleFlush();
 }
 void ChannelAccess::number(const QString& n, std::function<void(double)> callback,
                            const void* tag) {
@@ -260,7 +279,7 @@ void ChannelAccess::number(const QString& n, std::function<void(double)> callbac
     c->connectionDeadline = monotonicNow() + 1000;
   noteDeadline(c);
   subscribe(c);
-  ca_flush_io();
+  scheduleFlush();
 }
 void ChannelAccess::prepare(const QString& n) {
   for (auto c : channelsByName.value(n))
@@ -272,7 +291,7 @@ void ChannelAccess::prepare(const QString& n) {
   if (!c)
     return;
   c->prepared = true;
-  ca_flush_io();
+  scheduleFlush();
 }
 void ChannelAccess::setInitialAckT(const QString& n, bool v) {
   initialAckTargets.insert(n);
@@ -311,6 +330,7 @@ void ChannelAccess::subscribe(Channel* c) {
       : c->text ? DBE_VALUE | DBE_ALARM : DBE_ALARM;
   report(ca_create_subscription(type, 1, c->id, events, update, c, &c->subscription),
          "Subscribe " + c->name);
+  scheduleFlush();
 }
 void ChannelAccess::defer(Callback callback) {
   std::lock_guard<std::mutex> guard(callbackLock);
@@ -384,7 +404,7 @@ void ChannelAccess::update(event_handler_args a) {
   callback.status = a.status;
   callback.type = a.type;
   // The DBR buffer belongs to CA and is valid only during this callback.
-  if (a.status == ECA_NORMAL && a.dbr) {
+  if (a.status == ECA_NORMAL && a.dbr && a.count > 0) {
     callback.data = true;
     if (a.type == DBR_STRING) {
       auto value = static_cast<const char*>(a.dbr);
@@ -503,9 +523,10 @@ void ChannelAccess::rightsChanged(Channel* c) {
 void ChannelAccess::updated(Channel* c, const Callback& a) {
   if (clearing || c->cancelled)
     return;
+  const bool connected = c->id && ca_state(c->id) == cs_conn;
   // An event sent because reading is denied leaves the current alarm unknown;
   // the server sends another when access returns.
-  if (ca_read_access(c->id))
+  if (connected && ca_read_access(c->id))
     c->awaitingUpdate = false;
   if (!a.data) {
     if (!c->numbers.empty())
@@ -541,13 +562,13 @@ void ChannelAccess::updated(Channel* c, const Callback& a) {
     // Descriptions require read access only. Preserve the last valid text while
     // disconnected or unreadable instead of replacing it with an alarm value.
     // Call copies: a callback may cancel this channel or destroy the adapter.
-    if (a.type == DBR_STRING && ca_read_access(c->id))
+    if (a.type == DBR_STRING && connected && ca_read_access(c->id))
       if (const auto callback = c->text)
         callback(a.text);
     return;
   }
   if (!c->numbers.empty()) {
-    if (a.type != DBR_DOUBLE)
+    if (a.type != DBR_DOUBLE || !connected)
       return;
     if (!ca_read_access(c->id)) {
       numericUnavailable(c, "No read access for PV");
@@ -559,7 +580,7 @@ void ChannelAccess::updated(Channel* c, const Callback& a) {
     deliverNumber(c, a.number);
     return;
   }
-  if (a.type != DBR_STSACK_STRING)
+  if (a.type != DBR_STSACK_STRING || !connected)
     return;
   c->recheckAccess = false; // This fresh event also checks the current rights below.
   Event e = a.event;
@@ -617,10 +638,20 @@ bool ChannelAccess::put(const QString& n, double v, WriteKind kind) {
       if (kind == WriteKind::Value)
         status = ca_put(DBR_DOUBLE, c->id, &v);
       else if (kind == WriteKind::Severity || kind == WriteKind::Heartbeat) {
+        if (!std::isfinite(v) || v < std::numeric_limits<short>::min() ||
+            v > std::numeric_limits<short>::max()) {
+          report(ECA_BADTYPE, "Write " + n);
+          return false;
+        }
         short value = static_cast<short>(v);
         status = ca_put(DBR_SHORT, c->id, &value);
       } else {
         // ACKPV retains ALH's enum conversion, including signed-short values.
+        if (!std::isfinite(v) || v < std::numeric_limits<short>::min() ||
+            v > std::numeric_limits<short>::max()) {
+          report(ECA_BADTYPE, "Write " + n);
+          return false;
+        }
         unsigned short s = static_cast<unsigned short>(static_cast<short>(v));
         const auto type = kind == WriteKind::AckValue ? DBR_ENUM
                           : kind == WriteKind::Acknowledge ? DBR_PUT_ACKS : DBR_PUT_ACKT;
@@ -632,7 +663,7 @@ bool ChannelAccess::put(const QString& n, double v, WriteKind kind) {
         writeUnavailable.remove(n);
       if (kind == WriteKind::Severity && status == ECA_NORMAL)
         pendingSeverity.remove(n);
-      ca_flush_io();
+      flush();
       return status == ECA_NORMAL;
     }
   debugLog(options.debug, "CA", "write unavailable: " + n);
@@ -663,6 +694,7 @@ void ChannelAccess::cancel(const QString& n, const void* tag) {
         ca_clear_subscription(c->subscription);
         c->subscription = nullptr;
         ++c->epoch;
+        scheduleFlush();
       }
     }
 }
@@ -712,7 +744,7 @@ void ChannelAccess::clear() {
   clearing = true;
   for (auto& read : reads)
     for (auto& item : read->items)
-      if (item->id)
+      if (item->id && item->owned)
         ca_clear_channel(item->id);
   reads.clear();
   for (auto& c : channels) {
@@ -721,7 +753,7 @@ void ChannelAccess::clear() {
     if (c->id)
       ca_clear_channel(c->id);
   }
-  ca_flush_io();
+  flush();
   channels.clear();
   channelsByName.clear();
   channelsBySerial.clear();
@@ -739,7 +771,9 @@ void ChannelAccess::clear() {
 void ChannelAccess::poll() {
   if (!active || dispatching || clearing)
     return;
-  dispatching = true;
+  QScopedValueRollback<bool> guard(dispatching, true);
+  if (flushPending)
+    flush();
   ca_poll();
   // Adapters share one CA context, so ca_poll() may have queued work for any of them.
   QVector<QPointer<ChannelAccess>> adapters;
@@ -749,10 +783,8 @@ void ChannelAccess::poll() {
   for (const auto& adapter : adapters)
     if (adapter)
       adapter->dispatch();
-  if (!self) {
-    dispatching = false;
+  if (!self)
     return;
-  }
   auto now = monotonicNow();
   // Scan the channels only when an access recheck or connection deadline is
   // pending; the periodic poll otherwise costs nothing per channel.
@@ -776,10 +808,8 @@ void ChannelAccess::poll() {
         // Cancel invalidates haveLast; healthy recovery must use fresh IOC data.
         // Keeping this work on the channel also makes cancel/clear discard it.
         rightsChanged(c);
-        if (!self) {
-          dispatching = false;
+        if (!self)
           return;
-        }
       }
     }
   }
@@ -795,32 +825,27 @@ void ChannelAccess::poll() {
         continue;
       if (const auto callback = c->alarm) // A copy: the callback may remove this channel.
         callback({ALARM_NSTATUS, 4, 0, -1, "0"});
-      if (!self) {
-        dispatching = false;
+      if (!self)
         return;
-      }
       if ((c = channelsBySerial.value(serial)))
         numericUnavailable(c, "PV not connected");
-      if (!self) {
-        dispatching = false;
+      if (!self)
         return;
-      }
       // A severity output still waiting for its first connection (see put()).
       if ((c = channelsBySerial.value(serial)) && pendingSeverity.contains(c->name) &&
           !writeUnavailable.contains(c->name)) {
         writeUnavailable.insert(c->name);
         if (const auto callback = error)
           callback("PV not connected or not writable: " + c->name);
-        if (!self) {
-          dispatching = false;
+        if (!self)
           return;
-        }
       }
     }
     for (auto& c : channels)
       noteDeadline(c.get());
   }
-  dispatching = false;
+  if (self && flushPending)
+    flush();
 }
 void ChannelAccess::readStrings(const QStringList& names,
                                 std::function<void(QHash<QString, QString>)> done, int timeoutMs) {
@@ -833,8 +858,25 @@ void ChannelAccess::readStrings(const QStringList& names,
     item->owner = this;
     item->read = read.get();
     item->name = name;
-    if (ca_create_channel(name.toLocal8Bit().constData(), readConnection, item.get(),
-                          CA_PRIORITY_DEFAULT, &item->id) != ECA_NORMAL) {
+    // Reuse an existing connected alarm channel (never cleared except by clear())
+    // so periodic Alarm Details value reads avoid opening/closing a CA channel every 2 s.
+    Channel* existing = nullptr;
+    for (auto* c : channelsByName.value(name))
+      if (c->alarm && !c->cancelled && c->id && ca_state(c->id) == cs_conn) {
+        existing = c;
+        break;
+      }
+    if (existing) {
+      item->id = existing->id;
+      item->owned = false;
+      item->requested = true;
+      if (!ca_read_access(existing->id) ||
+          ca_array_get_callback(DBR_STRING, 1, existing->id, readValue, item.get()) != ECA_NORMAL) {
+        --read->pending;
+        item->id = nullptr;
+      }
+    } else if (ca_create_channel(name.toLocal8Bit().constData(), readConnection, item.get(),
+                                 CA_PRIORITY_DEFAULT, &item->id) != ECA_NORMAL) {
       --read->pending;
       item->id = nullptr;
     }
@@ -854,7 +896,7 @@ void ChannelAccess::finishRead(quint64 id) {
   auto owned = std::move(*found);
   reads.erase(found);
   for (auto& item : owned->items)
-    if (item->id)
+    if (item->id && item->owned)
       ca_clear_channel(item->id);
   ca_flush_io();
   if (owned->done)
@@ -875,13 +917,14 @@ void ChannelAccess::readConnected(ReadItem* item, long op) {
   if (clearing || item->requested || op != CA_OP_CONN_UP || !item->id ||
       ca_state(item->id) != cs_conn)
     return;
-  if (!ca_read_access(item->id))
-    return;
   // One get per item: a reconnect must not complete this field twice and
-  // consume another field's pending slot.
+  // consume another field's pending slot. Unreadable or rejected fields
+  // complete immediately instead of stalling until the read timeout.
   item->requested = true;
-  if (ca_array_get_callback(DBR_STRING, 1, item->id, readValue, item) != ECA_NORMAL) {
-    item->requested = false;
+  if (!ca_read_access(item->id) ||
+      ca_array_get_callback(DBR_STRING, 1, item->id, readValue, item) != ECA_NORMAL) {
+    if (--item->read->pending == 0)
+      QTimer::singleShot(0, this, [this, id = item->read->id] { finishRead(id); });
     return;
   }
   ca_flush_io();
@@ -895,7 +938,7 @@ void ChannelAccess::readValue(event_handler_args a) {
   callback.item = item;
   callback.read = item->read->id;
   callback.status = a.status;
-  if (a.status == ECA_NORMAL && a.dbr) {
+  if (a.status == ECA_NORMAL && a.dbr && a.count > 0) {
     auto value = static_cast<const char*>(a.dbr);
     callback.data = true;
     callback.text = QString::fromLocal8Bit(value, int(strnlen(value, MAX_STRING_SIZE)));

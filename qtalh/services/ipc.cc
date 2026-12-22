@@ -110,7 +110,7 @@ QByteArray printerRecord(const QByteArray& record, const QString& color) {
     end = "\033I";
   } else if (color == "hp_color") {
     if (sev > 0)
-      start = sev == 1 ? "\033&v3S" : "\033&v1S";
+      start = sev == 1 ? "\033&v3S" : sev == 3 ? "\033&v5S" : "\033&v1S";
     end = "\033E";
   } else if (color != "bw")
     throw std::runtime_error("Unknown printer color model");

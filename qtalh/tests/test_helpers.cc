@@ -3177,6 +3177,102 @@ private slots:
     f.close();
     QTRY_VERIFY(!log.commandsAllowed());
   }
+  void checkpointPathIsPortableAcrossDevicesAndReadsLegacy() {
+    QTemporaryDir dir;
+    const auto path = dir.filePath("alarm.log");
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadWrite));
+    file.write("line1\n");
+    file.flush();
+    const auto inode = logIdentity::inodeKey(file);
+    QVERIFY(!inode.isEmpty());
+    const auto portable = logIdentity::checkpointPath(file);
+    QVERIFY(portable.endsWith(".qtalh-position.i" + QString::fromLatin1(inode)));
+    // Must not embed host-local st_dev (only the inode key).
+    QVERIFY(!portable.endsWith("." + QString::fromLatin1(logIdentity::identity(file).toHex())));
+    // Legacy host-keyed (dev:ino hex) checkpoint still readable when portable is absent.
+    const auto legacyDevIno =
+        logIdentity::location(file) + ".qtalh-position." + QString::fromLatin1(logIdentity::identity(file).toHex());
+    QFile oldSidecar(legacyDevIno);
+    QVERIFY(oldSidecar.open(QIODevice::WriteOnly));
+    oldSidecar.write("legacy");
+    oldSidecar.close();
+    QCOMPARE(logIdentity::readableCheckpointPath(file), legacyDevIno);
+    // Once portable sidecar exists, it takes precedence.
+    QFile newSidecar(portable);
+    QVERIFY(newSidecar.open(QIODevice::WriteOnly));
+    newSidecar.write("portable");
+    newSidecar.close();
+    QCOMPARE(logIdentity::readableCheckpointPath(file), portable);
+  }
+  void offscreenStartupDoesNotHangOnMissingConfigOrBadArgs() {
+    const QString binary = QFileInfo(QCoreApplication::applicationFilePath()).dir().filePath("qtalh");
+    if (!QFileInfo::exists(binary)) QSKIP("qtalh binary not built alongside test_helpers");
+    {
+      QProcess p;
+      QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+      env.insert("DISPLAY", ":99");
+      p.setProcessEnvironment(env);
+      p.start(binary, {"-platform", "offscreen", "/nonexistent/qtalh_missing.alhConfig"});
+      QVERIFY(p.waitForFinished(5000));
+      QCOMPARE(p.exitStatus(), QProcess::NormalExit);
+      QVERIFY(p.exitCode() != 0);
+      QVERIFY(p.readAllStandardError().contains("Configuration not found"));
+    }
+    {
+      QProcess p;
+      QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+      env.insert("DISPLAY", ":99");
+      p.setProcessEnvironment(env);
+      p.start(binary, {"-platform", "offscreen", "--definitely-invalid-option"});
+      QVERIFY(p.waitForFinished(5000));
+      QCOMPARE(p.exitStatus(), QProcess::NormalExit);
+      QVERIFY(p.exitCode() != 0);
+      QVERIFY(!p.readAllStandardError().isEmpty());
+    }
+  }
+  void unopenedAlarmFileCountsLostRecordsOnRecovery() {
+    QTemporaryDir dir;
+    const auto subdir = dir.filePath("late");
+    Options o;
+    o.alarmFile = subdir + "/alarm";
+    o.opmodFile = dir.filePath("ops");
+    Logging log(o, "root");
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n");
+    State state; state.severity = 2; state.value = "v1";
+    // Directory does not exist yet: alarm file cannot open, lost must be counted.
+    log.alarm(d.channels()[0], state, 1000);
+    log.alarm(d.channels()[0], state, 2000);
+    QVERIFY(QDir().mkdir(subdir));
+    log.setAlarmFile(subdir + "/alarm");
+    state.value = "v3";
+    log.alarm(d.channels()[0], state, 3000);
+    QFile ops(o.opmodFile);
+    QVERIFY(ops.open(QIODevice::ReadOnly));
+    QVERIFY(ops.readAll().contains("2 records were not saved"));
+  }
+  void broadcastSanitizesEnvironmentMetadata() {
+    QTemporaryDir dir;
+    Options o;
+    o.config = dir.filePath("sanitized.alhConfig");
+    o.broadcast = true;
+    o.noLog = true;
+    const auto oldUser = qgetenv("USER");
+    const auto oldDisplay = qgetenv("DISPLAY");
+    qputenv("USER", "alice\nFORGED");
+    qputenv("DISPLAY", ":0\r\nEXTRA");
+    Logging log(o, "root");
+    const bool sent = log.sendBroadcast("hello");
+    if (oldUser.isNull()) qunsetenv("USER"); else qputenv("USER", oldUser);
+    if (oldDisplay.isNull()) qunsetenv("DISPLAY"); else qputenv("DISPLAY", oldDisplay);
+    QVERIFY(sent);
+    QFile f(o.config + ".MESS");
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    const auto lines = QString::fromLocal8Bit(f.readAll()).split('\n');
+    QCOMPARE(lines.size(), 4);
+    QVERIFY(lines[3].startsWith("FROM: User=alice FORGED"));
+    QVERIFY(lines[3].contains("display=:0") && lines[3].contains("EXTRA"));
+  }
 };
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);

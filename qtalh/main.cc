@@ -31,12 +31,28 @@ bool displayAvailable() {
   return true;
 #endif
 }
+bool isHeadlessPlatform(const QString& platform) {
+  return platform == "offscreen" || platform == "minimal";
+}
+QString requestedOptionValue(const QStringList& args, const QString& flag) {
+  const QString prefix = flag + '=';
+  for (int i = 1; i < args.size(); ++i) {
+    if (args[i] == flag && i + 1 < args.size())
+      return args[i + 1];
+    if (args[i].startsWith(prefix))
+      return args[i].mid(prefix.size());
+  }
+  return {};
+}
+QString requestedPlatform(const QStringList& args) {
+  const auto fromArg = requestedOptionValue(args, "-platform");
+  return fromArg.isEmpty() ? qEnvironmentVariable("QT_QPA_PLATFORM") : fromArg;
+}
 // A desktop launcher discards stderr, and a missing alarm handler is easily
 // overlooked. ALH reports the same mistakes in a window. Requires QApplication.
 void showStartupFailure(const char* reason, bool editor, const QString& config = {}) {
   // Nobody can see or close a window on Qt's displayless platforms.
-  const auto platform = QGuiApplication::platformName();
-  if (platform != "offscreen" && platform != "minimal")
+  if (!isHeadlessPlatform(QGuiApplication::platformName()))
     alh::showStartupError(QString::fromUtf8(reason) +
                               (config.isEmpty() ? QString() : "\n\nConfiguration file: " + config),
                           editor);
@@ -55,11 +71,17 @@ int main(int argc, char** argv) {
     try {
       options = alh::parseOptions(args);
     } catch (const std::exception& e) {
-      if (commandLineOnly(args) || !displayAvailable()) throw;
+      const auto platformName = requestedPlatform(args);
+      const auto displayName = requestedOptionValue(args, "-display");
+      if (!displayName.isEmpty())
+        qputenv("DISPLAY", displayName.toLocal8Bit());
+      if (commandLineOnly(args) || isHeadlessPlatform(platformName) || !displayAvailable()) throw;
       QTextStream(stderr) << "qtalh: " << e.what() << '\n';
-      QByteArray program = args.front().toLocal8Bit();
-      char* qtArgv[] = {program.data(), nullptr};
-      int qtArgc = 1;
+      QByteArray program = args.front().toLocal8Bit(), platformFlag("-platform"),
+                 platform = platformName.toLocal8Bit();
+      int qtArgc = platform.isEmpty() ? 1 : 3;
+      char* qtArgv[] = {program.data(), platformFlag.data(), platform.data(), nullptr};
+      qtArgv[qtArgc] = nullptr;
       QApplication app(qtArgc, qtArgv);
       showStartupFailure(e.what(), args.contains("-c"));
       return 1;
@@ -135,7 +157,11 @@ int main(int argc, char** argv) {
           // name resolves against -f or ALARMHANDLER) and preselect a file whose
           // name differs only in case, such as Booster.alhconfig.
           const QFileInfo missing(options.config);
-          QTextStream(stderr) << "qtalh: Configuration not found: " << missing.absoluteFilePath() << '\n';
+          const QString missingPath = options.config.isEmpty()
+              ? QStringLiteral("(none)") : missing.absoluteFilePath();
+          if (isHeadlessPlatform(QGuiApplication::platformName()))
+            throw alh::ParseError("Configuration not found: " + missingPath);
+          QTextStream(stderr) << "qtalh: Configuration not found: " << missingPath << '\n';
           QString initial = missing.dir().exists() ? missing.absolutePath() : options.configDir;
           for (const auto& name : missing.dir().entryList(QDir::Files))
             if (name.compare(missing.fileName(), Qt::CaseInsensitive) == 0)

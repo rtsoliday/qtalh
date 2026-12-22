@@ -2,7 +2,7 @@
 # or library overrides are authoritative, including nonexistent paths (useful
 # for building/testing without SDDS). Never borrow a core library from another
 # installation. The link probe is compiled, never executed, and stays quiet.
-SDDS_REPO ?= $(abspath $(RULES_DIR)../SDDS)
+SDDS_REPO ?= $(call win_path,$(abspath $(RULES_DIR)../SDDS))
 ifneq ($(strip $(SDDS_INCLUDE_DIR) $(SDDS_LIB_DIR)),)
 SDDS_CANDIDATES := explicit
 else

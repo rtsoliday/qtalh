@@ -104,13 +104,17 @@ LogSearchResult searchLogs(const LogSearch& request, const std::function<bool()>
   QVector<Record> records;
   int bytes = 0;
   QFileInfoList files;
-  // The selected file is authoritative, even when hidden or its basename
-  // happens to end in a date unrelated to the records being searched.
-  // A missing current daily file is normal; still discover its older siblings.
-  if (source.exists()) files << source;
+  // Discover dated siblings in chronological order and include the selected
+  // file at its chronological position so hitting the record/byte limit
+  // truncates at the end of the range rather than leaving a multi-day gap.
+  bool sourceAdded = false;
   for (const auto& file : directory.entryInfoList(QDir::Files | QDir::Hidden, QDir::Name)) {
     if (cancelled && cancelled()) { result.cancelled = true; return result; }
-    if (file.absoluteFilePath() == source.absoluteFilePath()) continue;
+    if (file.absoluteFilePath() == source.absoluteFilePath()) {
+      files << file;
+      sourceAdded = true;
+      continue;
+    }
     const auto name = file.fileName();
     if (name != base) {
       if (!name.startsWith(base + '.')) continue;
@@ -120,6 +124,7 @@ LogSearchResult searchLogs(const LogSearch& request, const std::function<bool()>
     }
     files << file;
   }
+  if (!sourceAdded && source.exists()) files << source;
   for (const auto& file : files) {
     if (cancelled && cancelled()) { result.cancelled = true; break; }
     QFile input(file.absoluteFilePath());
@@ -284,11 +289,11 @@ LiveLogUpdate readLiveLog(const LiveLogCursor& previous, const QString& path,
   LogTail tail;
   const auto previousSequence = cursor.validatedSequence;
   cursor.validatedSequence = 0;
-  // Without a checkpoint, a log whose first record is older than its last is
-  // only appended to: its latest records are at the end. Read just those, up to
-  // the size found above, so that a busy or large log also loads.
+  // Without a checkpoint, only huge logs (> LiveLogMaximumBytes) use the
+  // tail-only fast path, verified at start, middle, and end so wrapped circular
+  // logs under DST fall-back or clock skew are not misclassified as append-only.
   auto readEnd = [&] {
-    if (position.sequence || !file.seek(0)) return false;
+    if (position.sequence || size <= LiveLogMaximumBytes || !file.seek(0)) return false;
     const auto first = logTimestamp(QString::fromLocal8Bit(read(qMin(size, qint64(128)))));
     if (!first.isValid()) return false;
     // Complete records after `start`, followed by any partial one.
@@ -298,11 +303,20 @@ LiveLogUpdate readLiveLog(const LiveLogCursor& previous, const QString& path,
       if (start > 0) data.remove(0, data.indexOf('\n') + 1);
       return data.split('\n');
     };
+    auto midSample = [&](qint64 offset) {
+      file.seek(offset);
+      auto data = read(qMin(size - offset, qint64(512)));
+      const int nl = data.indexOf('\n');
+      if (nl < 0 || nl + 1 >= data.size()) return QDateTime();
+      return logTimestamp(QString::fromLocal8Bit(data.mid(nl + 1, 128)));
+    };
+    const auto mid = midSample(size / 2);
+    if (mid.isValid() && mid < first) return false;
     auto rows = rowsFrom(qMax(qint64(0), size - 16 * 1024));
     QDateTime last;
     for (int i = rows.size() - 1; i-- > 0 && !last.isValid();)
       last = logTimestamp(QString::fromLocal8Bit(rows[i]));
-    if (!last.isValid() || first >= last) return false;
+    if (!last.isValid() || first >= last || (mid.isValid() && mid > last)) return false;
     const auto start = qMax(qint64(0), size - LiveLogMaximumBytes);
     rows = rowsFrom(start);
     const auto partial = rows.takeLast();

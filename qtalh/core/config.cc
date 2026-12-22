@@ -400,10 +400,13 @@ public:
           lineOwners[name] = owner;
         };
         if (name == "BEEPSEVERITY") {
-          // The last line takes effect.
-          doc.beepSeverity = severity(value);
-          value = severityName(doc.beepSeverity);
-          documentLine("$BEEPSEVERITY " + value);
+          // The last valid line takes effect; ALH ignores NO_ALARM (0).
+          const int level = severity(value);
+          if (level > 0) {
+            doc.beepSeverity = level;
+            value = severityName(doc.beepSeverity);
+            documentLine("$BEEPSEVERITY " + value);
+          }
           continue;
         }
         if (name == "HEARTBEATPV") {
@@ -1059,6 +1062,11 @@ QString hierarchyChange(const Document& doc, const QString& text) {
   return moved(doc, reloaded);
 }
 QString writeCheckedConfig(const Document& doc, ConfigText form) {
+  for (const auto* node : doc.nodes()) {
+    if (node->name.isEmpty() ||
+        std::any_of(node->name.cbegin(), node->name.cend(), [](QChar ch) { return ch.isSpace(); }))
+      throw ParseError("Name must be a nonempty token");
+  }
   const auto text = writeConfig(doc, form);
   const auto change = hierarchyChange(doc, text);
   if (!change.isEmpty())

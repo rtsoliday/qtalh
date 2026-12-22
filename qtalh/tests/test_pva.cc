@@ -134,11 +134,15 @@ struct TestGet final : pva::ChannelGet, std::enable_shared_from_this<TestGet> {
   pva::ChannelGetRequester::shared_pointer requester;
   std::weak_ptr<pva::Channel> channel;
   int requests = 0;
+  bool throwOnGet = false;
   pva::Channel::shared_pointer getChannel() override { return channel.lock(); }
   void cancel() override {}
   void lastRequest() override {}
   void destroy() override {}
-  void get() override { ++requests; }
+  void get() override {
+    ++requests;
+    if (throwOnGet) throw std::runtime_error("simulated get failure");
+  }
   void ready() { requester->channelGetConnect(pvd::Status::Ok, shared_from_this(), scalarType()); }
   void answer(const pvd::PVStructurePtr& data) {
     requester->getDone(pvd::Status::Ok, shared_from_this(), data, std::make_shared<pvd::BitSet>());
@@ -1327,6 +1331,95 @@ private slots:
     QTRY_COMPARE(out->writer->submitted, QVector<double>{2});
     QTest::qWait(1200); // Past the connection deadline.
     QVERIFY2(errors.isEmpty(), qPrintable(errors.join('\n')));
+  }
+  void monitorRecoversAfterUnlistenAndFailure() {
+    qint64 clock = 0;
+    PvAccess pv;
+    pv.monotonicNow = [&] { return clock; };
+    Event last;
+    last.severity = -1;
+    pv.monitor("pva://alarm", [&](Event e) { last = e; });
+    auto channel = provider->channels.back();
+    auto first = channel->monitor;
+    first->post(1);
+    QTRY_COMPARE(last.value, QString("1"));
+    // Unlisten followed by reconnect must recreate the monitor and recover.
+    first->requester->unlisten(first);
+    QTRY_COMPARE(last.severity, 4);
+    channel->state(pva::Channel::DISCONNECTED);
+    channel->state(pva::Channel::CONNECTED);
+    QTRY_VERIFY(channel->monitor != first);
+    QVERIFY(first->destroyed);
+    auto second = channel->monitor;
+    second->post(2);
+    QTRY_COMPARE(last.value, QString("2"));
+    QCOMPARE(last.severity, 0);
+    // Unlisten while staying connected must also recover on the retry deadline.
+    second->requester->unlisten(second);
+    QTRY_COMPARE(last.severity, 4);
+    clock = 2500;
+    QTRY_VERIFY_WITH_TIMEOUT(channel->monitor != second, 5000);
+    QVERIFY(second->destroyed);
+    channel->monitor->post(3);
+    QTRY_COMPARE(last.value, QString("3"));
+    QCOMPARE(last.severity, 0);
+  }
+  void getExceptionDoesNotFreezeDrain() {
+    PvAccess pv;
+    Event last;
+    last.severity = -1;
+    pv.monitor("pva://alarm", [&](Event e) { last = e; });
+    auto alarmChannel = provider->channels.back();
+    bool done = false;
+    pv.readStrings({"pva://field"}, [&](QHash<QString, QString>) { done = true; }, 200);
+    auto readChannel = provider->channels.back();
+    readChannel->reader->throwOnGet = true;
+    readChannel->reader->ready();
+    QTRY_VERIFY(done);
+    // Subsequent alarm updates must continue draining cleanly.
+    alarmChannel->monitor->post(42, 2);
+    QTRY_COMPARE(last.value, QString("42"));
+    QCOMPARE(last.severity, 2);
+  }
+  void cancelledGlobalPvaChannelDoesNotOpenPut() {
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pva://readonly C----\n");
+    PvAccess pv({true, false});
+    Engine engine(d, {true, false}, &pv);
+    engine.start();
+    QCoreApplication::processEvents();
+    QCOMPARE(provider->channels.size(), size_t(1));
+    QVERIFY(!provider->channels[0]->writer);
+    provider->channels[0]->state(pva::Channel::DISCONNECTED);
+    provider->channels[0]->state(pva::Channel::CONNECTED);
+    QCoreApplication::processEvents();
+    QVERIFY(!provider->channels[0]->writer);
+  }
+  void pvaSchemeCasingAndReconnectObservationReset() {
+    PvAccess pv({true, false});
+    int a = 0, b = 0;
+    Event lastA, lastB;
+    pv.monitor("PVA://Mixed", [&](Event e) { lastA = e; }, &a);
+    pv.monitor("pva://Mixed", [&](Event e) { lastB = e; }, &b);
+    // Both casings share a single channel and acknowledgement state.
+    QCOMPARE(provider->channels.size(), size_t(1));
+    auto channel = provider->channels[0];
+    channel->monitor->post(10, 2);
+    QTRY_COMPARE(lastA.severity, 2);
+    QTRY_COMPARE(lastB.severity, 2);
+    // Disconnect caches NOT_CONNECTED, cancel b, then reconnect before new sample.
+    channel->state(pva::Channel::DISCONNECTED);
+    QTRY_COMPARE(lastA.severity, 4);
+    pv.cancel("pva://Mixed", &b);
+    channel->state(pva::Channel::CONNECTED);
+    QCoreApplication::processEvents();
+    lastB = {};
+    lastB.severity = -1;
+    pv.monitor("pva://Mixed", [&](Event e) { lastB = e; }, &b);
+    QCoreApplication::processEvents();
+    // Stale NOT_CONNECTED from offline period must NOT be replayed after reconnect.
+    QCOMPARE(lastB.severity, -1);
+    channel->monitor->post(0, 0);
+    QTRY_COMPARE(lastB.severity, 0);
   }
   void destructionWhileServerThreadPosts() {
     auto pv = std::make_unique<PvAccess>();

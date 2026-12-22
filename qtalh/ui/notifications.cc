@@ -142,8 +142,12 @@ bool subscriptionEditor(QWidget* parent, NotificationSubscription& r,
   auto scope = new QComboBox;
   scope->setObjectName("subscriptionScope");
   scope->addItem("Whole configuration", QString());
-  for (auto n : doc.nodes())
-    scope->addItem(Engine::channelPath(n), Engine::nodeIdentity(n));
+  const bool includeChannels = doc.channels().size() <= 500;
+  for (auto n : doc.nodes()) {
+    const auto id = Engine::nodeIdentity(n);
+    if (n->group || includeChannels || id == r.scope)
+      scope->addItem(Engine::channelPath(n), id);
+  }
   int index = scope->findData(r.scope);
   if (index < 0) {
     scope->addItem("Missing scope (choose a replacement)", r.scope);

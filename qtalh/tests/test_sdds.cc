@@ -154,6 +154,9 @@ private slots:
     s.unack = 2; s.presentation.unack = 0; s.changedAt = -12345;
     s.mask[Ack] = true; s.mask[AckT] = true; s.mask[Log] = true;
     s.shelf = {1700000123456LL, "maintenance", "operator"};
+    auto& active = engine.mutableState(nodes[2]);
+    active.initialized = true; active.awaitingObservation = false;
+    active.status = 3; active.severity = 2; active.unack = 2;
     auto path = dir.filePath(QString::fromUtf8("snapshot µ.sdds"));
     saveAlarmSnapshotSdds(path, engine);
     Reader r(path); QCOMPARE(r.rows(), 3); QCOMPARE(r.data.layout.data_mode.mode, SDDS_BINARY);
@@ -166,6 +169,8 @@ private slots:
     QCOMPARE(r.column<int32_t>("Status")[0], 3); QCOMPARE(r.column<int32_t>("Severity")[0], 2);
     QCOMPARE(r.column<int32_t>("UnacknowledgedSeverity")[0], 0);
     QCOMPARE(r.column<int32_t>("UnderlyingUnacknowledgedSeverity")[0], 2);
+    QCOMPARE(r.column<int32_t>("UnacknowledgedSeverity")[2], 2);
+    QCOMPARE(r.column<int32_t>("UnderlyingUnacknowledgedSeverity")[2], 2);
     QCOMPARE(r.column<double>("ChangedTime")[0], -12.345);
     QCOMPARE(r.exact("ChangedMilliseconds")[0], QString("-12345"));
     QVERIFY(std::isnan(r.column<double>("ChangedTime")[1]));

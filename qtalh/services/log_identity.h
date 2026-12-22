@@ -32,6 +32,24 @@ inline QByteArray identity(QFile& file) {
   return QByteArray::number(quint64(info.st_dev)) + ':' + QByteArray::number(quint64(info.st_ino));
 #endif
 }
+// Portable file-within-filesystem key for sidecars and shared xattrs.
+// On Linux NFS mounts st_dev is host-local and changes across workstations and
+// remounts, whereas st_ino (the NFS fileid) is stable across all clients
+// sharing the same log directory.
+inline QByteArray inodeKey(QFile& file) {
+  if (!file.isOpen()) return {};
+#ifdef Q_OS_WIN
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(reinterpret_cast<HANDLE>(_get_osfhandle(file.handle())), &info))
+    return {};
+  const auto inode = (quint64(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+  return QByteArray::number(inode);
+#else
+  struct stat info{};
+  if (::fstat(file.handle(), &info) != 0) return {};
+  return QByteArray::number(quint64(info.st_ino));
+#endif
+}
 inline QByteArray revision(QFile& file) {
 #ifdef Q_OS_WIN
   BY_HANDLE_FILE_INFORMATION info{};
@@ -114,13 +132,17 @@ inline void writeLocation(QFile& file, const QString& path) {
 }
 inline QString location(QFile& file) {
   const auto key = identity(file);
+  const auto inode = inodeKey(file);
   const auto stored = readLocation(file);
-  const QByteArray prefix = "ALHLOC02\n" + key + '\n';
+  const QByteArray prefixV3 = "ALHLOC03\n" + inode + '\n';
+  const QByteArray prefixV2 = "ALHLOC02\n" + key + '\n';
   // The locator belongs to the open inode, not its current pathname. Bind it
   // to that identity so copying xattrs to a replacement cannot borrow the old
   // file's checkpoint. Older plain-path locators still need path validation.
-  if (!key.isEmpty() && stored.startsWith(prefix))
-    return QString::fromUtf8(stored.mid(prefix.size()));
+  if (!inode.isEmpty() && stored.startsWith(prefixV3))
+    return QString::fromUtf8(stored.mid(prefixV3.size()));
+  if (!key.isEmpty() && stored.startsWith(prefixV2))
+    return QString::fromUtf8(stored.mid(prefixV2.size()));
   QStringList candidates;
   if (!key.isEmpty()) {
     QMutexLocker guard(&mutex);
@@ -132,7 +154,7 @@ inline QString location(QFile& file) {
       candidates << known;
     }
   }
-  if (!stored.startsWith("ALHLOC02\n") && !stored.isEmpty())
+  if (!stored.startsWith("ALHLOC03\n") && !stored.startsWith("ALHLOC02\n") && !stored.isEmpty())
     candidates << QString::fromUtf8(stored);
   for (const auto& path : candidates) {
     QFile original(path);
@@ -145,18 +167,23 @@ inline QString location(QFile& file) {
 }
 inline QString checkpointPath(QFile& file) {
   // A renamed file and its replacement may both still be written. Separate
-  // their sidecars even though their locators have the same original basename.
-  return location(file) + ".qtalh-position." + QString::fromLatin1(identity(file).toHex());
+  // their sidecars by filesystem-stable inode (without host-local st_dev) so
+  // NFS clients share one checkpoint file instead of creating per-host copies.
+  const auto inode = inodeKey(file);
+  if (inode.isEmpty()) return location(file) + ".qtalh-position";
+  return location(file) + ".qtalh-position.i" + QString::fromLatin1(inode);
 }
 inline QString readableCheckpointPath(QFile& file) {
   const auto current = checkpointPath(file);
   if (QFileInfo::exists(current)) return current;
-  // Upgrade existing logs on the next write. Recovery/readers validate the
-  // legacy cursor against the log contents before accepting it.
+  // Upgrade smoothly from prior host-keyed (dev:ino hex) or unkeyed sidecars.
+  const auto legacyDevIno = location(file) + ".qtalh-position." + QString::fromLatin1(identity(file).toHex());
+  if (QFileInfo::exists(legacyDevIno)) return legacyDevIno;
   return location(file) + ".qtalh-position";
 }
 inline void remember(QFile& file, const QString& path, const std::shared_ptr<void>& lifetime) {
   const auto key = identity(file);
+  const auto inode = inodeKey(file);
   if (key.isEmpty()) return;
   {
     QMutexLocker guard(&mutex);
@@ -166,9 +193,9 @@ inline void remember(QFile& file, const QString& path, const std::shared_ptr<voi
     locationOrder.append(key);
     pruneLocked();
   }
-  // Persist once per writer, not per alarm. The identity-qualified locator
-  // survives a rename and can also be used by readers in other processes.
-  writeLocation(file, QString::fromUtf8("ALHLOC02\n" + key + '\n') + path);
+  // Persist once per writer, not per alarm. The inode-qualified locator
+  // survives a rename and works across NFS workstations with different st_dev.
+  writeLocation(file, QString::fromUtf8("ALHLOC03\n" + inode + '\n') + path);
 }
 } // namespace logIdentity
 } // namespace alh

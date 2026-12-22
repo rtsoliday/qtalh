@@ -70,7 +70,11 @@ private:
   // Remember queued dated/previous destinations until teardown has flushed them,
   // even if the user selects another file while its recovery worker is running.
   QVector<std::weak_ptr<AlarmLogFile>> pendingAlarmFiles;
+  // Keep a small cache of recent out-of-day dated files (-T) so backdated
+  // timestamps reuse their open handle, failure state, and lost count.
+  QList<QPair<QString, std::shared_ptr<AlarmLogFile>>> recentDatedFiles;
   QString openedAlarmPath;
+  int unopenedAlarmLost = 0;
   std::unique_ptr<QFile> opmodFile = std::make_unique<QFile>();
   int lockFd = -1, broadcastFd = -1;
   bool master = true;

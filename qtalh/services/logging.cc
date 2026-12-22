@@ -119,6 +119,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
   std::future<logRecovery::Result> recovery;
   int recoveringMaximum = 0, recoveryPollMs = 10;
   static constexpr int RetryRecovery = -2;
+  static constexpr int CheckpointFailed = 2;
   bool recoveryRewrite = false, scheduled = false;
   QTemporaryFile pending{QDir::tempPath() + "/qtalh-alarm-spool.XXXXXX"};
   qint64 pendingOffset = 0, pendingEnd = 0;
@@ -325,7 +326,16 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       if (result < 0) return; // The FIFO entry remains until recovery finishes.
       recoveryPollMs = 10;
       pendingOffset += 8 + length;
-      if (!result) reportAsyncError();
+      if (result == 0) {
+        ++lost;
+        reportAsyncError();
+      } else if (result == CheckpointFailed) {
+        // Record was saved; report checkpoint failure without suppressing
+        // future real write errors or incrementing lost.
+        const auto reason = positionError;
+        if (asyncError) asyncError(reason);
+        else qWarning("%s", qPrintable(reason));
+      }
       if (!wait && budget.elapsed() >= 5) return;
     }
     if (pending.isOpen()) {
@@ -344,14 +354,17 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       reportAsyncError(true);
     }
   }
-  bool write(const QByteArray& bytes, int maximum) {
-    if (pending.isOpen()) return enqueue(bytes, maximum);
+  // Returns: 1 = written, CheckpointFailed (2) = written but new checkpoint
+  // error, 0 = record write failed, -1 = queued for recovery scan,
+  // RetryRecovery (-2) = pre-write recovery failure.
+  int write(const QByteArray& bytes, int maximum) {
+    if (pending.isOpen()) return enqueue(bytes, maximum) ? 1 : 0;
     const int result = writeNow(bytes, maximum, false);
     if (result == RetryRecovery) {
       recoveryPollMs = 1000;
       reportAsyncError();
     }
-    return result < 0 ? enqueue(bytes, maximum) : result != 0;
+    return result < 0 ? (enqueue(bytes, maximum) ? 1 : 0) : result;
   }
   bool setAppendMode(bool enabled) {
 #ifndef Q_OS_WIN
@@ -476,8 +489,12 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
     }
     bool rewrite = recoveryRewrite;
     recoveryRewrite = false;
+    const bool replaced = nextRecord < int(records.size());
+    const QByteArray previousRecord = replaced ? records[nextRecord] : QByteArray();
+    const Hash previousHash = replaced ? recordHashes[nextRecord] : Hash{};
+    const qint64 previousOffset = nextOffset;
     const auto hash = recordHash(nextRecord, bytes);
-    if (nextRecord < int(records.size())) {
+    if (replaced) {
       rewrite |= records[nextRecord].size() != bytes.size();
       toggle(recordHashes[nextRecord]);
       records[nextRecord] = bytes;
@@ -506,15 +523,26 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       nextOffset = file.pos();
     }
     ok = ok && file.flush();
-    if (!ok)
-      limit = -1; // Re-read the actual file before retrying after a write error.
+    if (!ok) {
+      // Roll back the failed record in memory and rewrite cleanly once writes
+      // succeed again, without triggering a full SHA-256 rescan on every ENOSPC.
+      toggle(hash);
+      if (replaced) {
+        records[nextRecord] = previousRecord;
+        recordHashes[nextRecord] = previousHash;
+        toggle(previousHash);
+      } else {
+        records.pop_back();
+        recordHashes.pop_back();
+      }
+      nextOffset = previousOffset;
+      recoveryRewrite = true;
+      return 0;
+    }
     if (++nextRecord == maximum) {
       nextRecord = 0;
       nextOffset = 0;
     }
-    // Bind the cursor to the actual contents so stale metadata is ignored after
-    // a legacy writer, truncation, or an interrupted write changes the log.
-    if (!ok) return 0;
     failing = false;
     if (savePosition()) {
       reportedPositionError.clear();
@@ -525,7 +553,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
     // report every alarm. Like open errors, report each failure once per outage.
     if (positionError == reportedPositionError) return 1;
     reportedPositionError = positionError;
-    return 0;
+    return CheckpointFailed;
   }
 };
 namespace {
@@ -669,8 +697,9 @@ bool setLock(int fd, bool acquire, QString* failure = nullptr) {
   range.l_type = acquire ? F_WRLCK : F_UNLCK;
   range.l_whence = SEEK_SET;
   if (::fcntl(fd, F_OFD_SETLK, &range) == 0) return true;
-  // Kernels before Linux 3.15 lack open file description locks.
-  if (errno != EINVAL) {
+  // Kernels or filesystems lacking open file description locks report EINVAL,
+  // EOPNOTSUPP, or ENOSYS; fall back to POSIX lockf() in those cases.
+  if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOSYS) {
     if (failure && errno != EAGAIN && errno != EACCES)
       *failure = QString::fromLocal8Bit(strerror(errno));
     return false;
@@ -766,6 +795,9 @@ Logging::~Logging() {
   error = {};
   for (const auto& pending : pendingAlarmFiles)
     if (auto file = pending.lock()) file->finishPending();
+  for (const auto& entry : recentDatedFiles)
+    if (entry.second) entry.second->finishPending();
+  recentDatedFiles.clear();
   if (alarmFile) alarmFile->finishPending();
   if (broadcastPending()) {
     const auto owner = sharedLocks.constFind(broadcastFd);
@@ -970,7 +1002,25 @@ void Logging::record(bool alarm, const QString& rawBody, qint64 time, int code) 
     if (alarm && options.dated) {
       const auto eventPath = options.alarmFile + dateSuffix(QDateTime::fromMSecsSinceEpoch(time).date());
       if (eventPath != openedAlarmPath) {
-        destination = acquireAlarmFile(eventPath, false);
+        destination.reset();
+        for (int i = 0; i < recentDatedFiles.size(); ++i)
+          if (recentDatedFiles[i].first == eventPath) {
+            destination = recentDatedFiles[i].second;
+            recentDatedFiles.move(i, recentDatedFiles.size() - 1);
+            break;
+          }
+        if (!destination || !destination->file.isOpen()) {
+          destination = acquireAlarmFile(eventPath, false);
+          if (destination->file.isOpen()) {
+            for (int i = recentDatedFiles.size() - 1; i >= 0; --i)
+              if (recentDatedFiles[i].first == eventPath) recentDatedFiles.removeAt(i);
+            recentDatedFiles.append({eventPath, destination});
+            while (recentDatedFiles.size() > 8) {
+              recentDatedFiles.first().second->finishPending();
+              recentDatedFiles.removeFirst();
+            }
+          }
+        }
         const auto failure = destination->file.isOpen() ? QString()
             : "Cannot open dated alarm log: " + destination->file.errorString();
         if (!failure.isEmpty() && failure != datedOpenError && error) error(failure);
@@ -988,8 +1038,8 @@ void Logging::record(bool alarm, const QString& rawBody, qint64 time, int code) 
           else qWarning("%s", qPrintable(reason));
         };
       }
-      bool ok = alarm ? destination->write(bytes, options.maxRecords)
-                      : f.write(bytes) == bytes.size() && f.flush();
+      const int writeStatus = alarm ? destination->write(bytes, options.maxRecords)
+                                    : (f.write(bytes) == bytes.size() && f.flush() ? 1 : 0);
       if (alarm && destination->pending.isOpen()) {
         pendingAlarmFiles.erase(std::remove_if(pendingAlarmFiles.begin(), pendingAlarmFiles.end(),
             [](const auto& file) { return file.expired(); }), pendingAlarmFiles.end());
@@ -997,23 +1047,30 @@ void Logging::record(bool alarm, const QString& rawBody, qint64 time, int code) 
             [&](const auto& file) { return file.lock() == destination; });
         if (!known) pendingAlarmFiles.push_back(destination);
       }
-      bool& failing = alarm ? destination->failing : opmodWriteFailed;
-      const bool reported = failing;
-      if (!ok) failing = true;
-      else if (!alarm) failing = false; // The alarm file clears its own.
-      if (!ok && !reported && error)
-        error(alarm && !destination->positionError.isEmpty()
-                  ? destination->positionError
-                  : "Log write failed: " + f.errorString());
-      if (alarm) {
-        // A checkpoint failure is reported here too, but its record is written.
-        if (!ok && (destination->positionError.isEmpty() ||
-                    destination->positionError != destination->reportedPositionError))
-          ++destination->lost;
-        else if (const int lost = std::exchange(destination->lost, 0))
-          operation(nullptr, QString("Alarm log written again; %1 record%2 not saved")
-                                 .arg(lost).arg(lost == 1 ? " was" : "s were"));
+      if (writeStatus == AlarmLogFile::CheckpointFailed) {
+        if (error && !destination->positionError.isEmpty())
+          error(destination->positionError);
+      } else {
+        const bool ok = writeStatus != 0;
+        bool& failing = alarm ? destination->failing : opmodWriteFailed;
+        const bool reported = failing;
+        if (!ok) failing = true;
+        else if (!alarm) failing = false; // The alarm file clears its own.
+        if (!ok && !reported && error)
+          error(alarm && !destination->positionError.isEmpty()
+                    ? destination->positionError
+                    : "Log write failed: " + f.errorString());
+        if (alarm) {
+          if (!ok)
+            ++destination->lost;
+          else if (const int lost = std::exchange(destination->lost, 0) +
+                                    std::exchange(unopenedAlarmLost, 0))
+            operation(nullptr, QString("Alarm log written again; %1 record%2 not saved")
+                                   .arg(lost).arg(lost == 1 ? " was" : "s were"));
+        }
       }
+    } else if (alarm) {
+      ++unopenedAlarmLost;
     }
   }
   if (options.printerKey && alarm)
@@ -1267,9 +1324,9 @@ bool Logging::sendBroadcast(const QString& entered, int minutes, bool reloadFaci
   QString id = QString::number(lastMessageTime) + '-' + QString::number(QCoreApplication::applicationPid());
   QString data = id + '\n' + body + "\nDate is " +
                  QLocale::c().toString(QDateTime::currentDateTime(), "ddd MMM d HH:mm:ss yyyy") +
-                 "\nFROM: User=" + qEnvironmentVariable("USER") +
-                 " host=" + QHostInfo::localHostName() +
-                 " display=" + qEnvironmentVariable("DISPLAY");
+                 "\nFROM: User=" + broadcastLine(qEnvironmentVariable("USER")) +
+                 " host=" + broadcastLine(QHostInfo::localHostName()) +
+                 " display=" + broadcastLine(qEnvironmentVariable("DISPLAY"));
   auto bytes = data.toLocal8Bit();
   if (bytes.size() > MaximumBroadcastBytes) {
     setLock(broadcastFd, false);

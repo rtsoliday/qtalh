@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import platform
 import socket
 import subprocess
 import sys
@@ -33,18 +34,42 @@ Commands in this terminal (acknowledge alarms in the QtALH window):
 """
 
 
+def default_epics_arch():
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Darwin":
+        return "darwin-aarch64" if machine in ("arm64", "aarch64") else "darwin-x86"
+    if system == "Linux":
+        return "linux-aarch64" if machine in ("arm64", "aarch64") else "linux-x86_64"
+    return f"{system.lower()}-{machine}"
+
+
+def default_qtalh_binary():
+    system = platform.system()
+    machine = platform.machine()
+    candidates = [
+        ROOT / "bin" / f"{system}-{machine}" / "qtalh",
+        *sorted((ROOT / "bin").glob("*/qtalh")),
+        *sorted((ROOT / "qtalh").glob("O.*/qtalh")),
+    ]
+    for path in candidates:
+        if os.access(path, os.X_OK):
+            return path
+    return candidates[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--style", choices=("motif", "fusion"), default="fusion")
+    parser.add_argument("--style", choices=("modern", "motif", "fusion"), default="modern")
     parser.add_argument("--silent", action="store_true", help="Start QtALH with alarm sound silenced")
     parser.add_argument("--mode", choices=("local", "global", "passive"), default="local")
     parser.add_argument("--port", type=int, default=15068, help="CA port; repeater uses port + 1")
     parser.add_argument("--webhook-port", type=int, default=18080)
     parser.add_argument("--epics-bin", type=Path,
-                        default=ROOT.parent / "epics-base/bin/linux-x86_64")
+                        default=ROOT.parent / "epics-base/bin" / default_epics_arch())
     parser.add_argument("--smoke-test", action="store_true", help="Check lab without opening a GUI")
     args = parser.parse_args()
-    app = ROOT / "bin/Linux-x86_64/qtalh"
+    app = default_qtalh_binary()
     for program in (app, *(args.epics_bin / p for p in ("softIoc", "caput", "caget", "caRepeater"))):
         if not os.access(program, os.X_OK):
             parser.error(f"Missing executable: {program}")

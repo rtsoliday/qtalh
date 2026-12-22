@@ -250,7 +250,9 @@ QFont contentFont() {
 void sizeDialog(QDialog* dialog, const QSize& legacySize) {
   if (legacyAppearance()) { dialog->resize(legacySize); return; }
   dialog->ensurePolished();
-  auto available = dialog->screen()->availableGeometry().size() - QSize(40, 60);
-  dialog->resize(dialog->sizeHint().expandedTo(legacySize).boundedTo(available));
+  auto size = dialog->sizeHint().expandedTo(legacySize);
+  if (auto* screen = dialog->screen() ? dialog->screen() : QGuiApplication::primaryScreen())
+    size = size.boundedTo(screen->availableGeometry().size() - QSize(40, 60));
+  dialog->resize(size);
 }
 } // namespace alh

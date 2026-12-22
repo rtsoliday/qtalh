@@ -1404,6 +1404,48 @@ private slots:
     QCOMPARE(operations.size(), 1);
     QVERIFY(operations[0].startsWith("Notification Paused"));
   }
+  void mailerTimeoutRetiresHungProcessWithoutBlocking() {
+    QTemporaryDir dir;
+    NotificationService service(nullptr, dir.filePath("settings.json"));
+    service.transportTimeoutMs = 150;
+    NotificationSettings s = settings();
+    s.destinations[0].kind = "email";
+    s.destinations[0].program = QCoreApplication::applicationFilePath();
+    s.destinations[0].arguments = QStringList{"--hang-mail"};
+    s.destinations[0].sender = "alh@example.invalid";
+    s.destinations[0].recipients = QStringList{"ops@example.invalid"};
+    service.apply(s);
+    QElapsedTimer timer;
+    timer.start();
+    service.sendTest("ops");
+    QTRY_VERIFY_WITH_TIMEOUT(
+        std::any_of(service.activity.cbegin(), service.activity.cend(),
+                    [](const QString& line) { return line.contains("Mailer timeout"); }),
+        5000);
+    // Must never block in ~QProcess::waitForFinished(30000).
+    QVERIFY2(timer.elapsed() < 5000, qPrintable(QString::number(timer.elapsed())));
+  }
+  void globalErrorSubscriptionFiresOnCommunicationError() {
+    NotificationSettings s = settings();
+    s.subscriptions[0].minimumSeverity = 4; // ERROR
+    s.subscriptions[0].stages[0].delaySeconds = 0;
+    s.subscriptions[0].cooldownSeconds = 0;
+    NotificationPolicy policy;
+    configure(policy, s);
+    ChannelUpdate u;
+    u.identity = "C2:pv"; u.path = "/root/pv"; u.pv = "pv";
+    u.ancestors = QStringList{"C2:pv", "G4:root"};
+    u.initialized = true; u.available = false; u.communicationError = true;
+    u.severity = 4; u.unack = 4; u.status = 22;
+    policy.observe(u, 0);
+    policy.tick(0);
+    policy.tick(10000);
+    QCOMPARE(policy.pending(), 1);
+    NotificationEnvelope env;
+    QVERIFY(policy.take(env, 10000));
+    QCOMPARE(env.alarms.size(), 1);
+    QCOMPARE(env.alarms[0].state.severity, 4);
+  }
   void engineObserverAndLocalReload() {
     auto doc = parseConfig("GROUP NULL root\nCHANNEL root pv\n");
     Engine engine(doc, {});
@@ -1430,6 +1472,12 @@ private slots:
 };
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
+  if (app.arguments().value(1) == "--hang-mail") {
+    QEventLoop loop;
+    QTimer::singleShot(60000, &loop, &QEventLoop::quit);
+    loop.exec();
+    return 0;
+  }
   if (app.arguments().value(1) == "--fake-mail") {
 #ifdef Q_OS_WIN
     // Preserve MIME CRLF bytes rather than applying CRT text-mode translation.

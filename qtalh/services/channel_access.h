@@ -84,8 +84,8 @@ private:
   QSet<QString> initialAckWritten;
   QHash<QString, double> pendingSeverity;
   QSet<QString> writeUnavailable; // Reported once until writable or a write succeeds.
-  QTimer timer;
-  bool active = false, clearing = false;
+  QTimer timer, flushTimer;
+  bool active = false, clearing = false, flushPending = false;
   // poll() scans channels only for pending access rechecks or connection deadlines.
   bool recheckPending = false;
   qint64 nextDeadline = 0;
@@ -94,6 +94,8 @@ private:
   // searches can take many seconds to connect without anything being wrong.
   qint64 connectionQuietUntil = 0;
   void noteDeadline(const Channel*);
+  void scheduleFlush();
+  void flush();
   void forget(Channel*);
   Channel* add(const QString&);
   void subscribe(Channel*);
@@ -107,7 +109,7 @@ private:
     Read* read = nullptr;
     QString name;
     chid id = nullptr;
-    bool requested = false;
+    bool requested = false, owned = true;
   };
   struct Read {
     QHash<QString, QString> values;

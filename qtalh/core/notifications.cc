@@ -618,21 +618,23 @@ void NotificationPolicy::observe(const ChannelUpdate& s, qint64 now) {
       continue;
     QString key = token(id, s.identity);
     auto it = episodes.find(current.value(key));
+    const bool watchesErrors = r->minimumSeverity >= ErrorSeverity;
     bool eligible = s.initialized && !s.suppressed && s.unack >= r->minimumSeverity;
     if (it != episodes.end()) {
       it->state = s;
-      // Global communication errors now have a local acknowledgement latch.
-      // Keep the episode and its clock paused across a gap even when unack is
-      // nonzero; only a fresh IOC observation may resume delivery.
-      if (!s.initialized || (!s.available && !s.suppressed &&
+      // Global communication errors have a local acknowledgement latch.
+      // Keep non-ERROR episodes and their clock paused across a gap even when
+      // unack is nonzero; only a fresh IOC observation may resume delivery.
+      // Subscriptions explicitly targeting ERROR (4) must proceed on them.
+      if (!s.initialized || (!watchesErrors && !s.available && !s.suppressed &&
                             (s.unack == 0 || s.communicationError))) {
         it->waiting = true;
         continue;
       }
       it->waiting = false;
       if (!eligible)
-        end(*it, s.available && !s.suppressed && s.unack == 0);
-    } else if (eligible && !s.communicationError) {
+        end(*it, (s.available || watchesErrors) && !s.suppressed && s.unack == 0);
+    } else if (eligible && (watchesErrors || !s.communicationError)) {
       Episode e;
       e.id = notificationId();
       e.subscription = id;

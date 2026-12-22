@@ -81,13 +81,17 @@ int main(int argc, char** argv) {
     char protocol[] = "netpath";
 #endif
     char diagnostic[] = "qtalh_DB";
+    timeval timeout{10, 0};
+#ifdef __APPLE__
     CLIENT* client = clnt_create(host.data(), program, 1, protocol);
+#else
+    CLIENT* client = clnt_create_timed(host.data(), program, 1, protocol, &timeout);
+#endif
     if (!client) {
       clnt_pcreateerror(diagnostic);
       return;
     }
     char* text = record.data();
-    timeval timeout{10, 0};
     char result = 0;
     if (clnt_call(client, 1, encode, reinterpret_cast<caddr_t>(&text),
                   voidResult, &result, timeout) != RPC_SUCCESS)

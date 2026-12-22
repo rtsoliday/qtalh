@@ -32,11 +32,14 @@ private:
   bool ready = false, waiting = false, playing = false, testing = false, failed = false;
   qint64 length = 0;     // Of the clip, in ms, once known.
   QElapsedTimer since;   // The unanswered request, or the start of the clip.
+  void createPlayer();
+  void abandonPlayer();
   void start();
   void kill();
   void reset();
   void read();
   void fail(QString reason);
+  quint64 requestId = 0, nextRequest = 0;
 };
 // The child: `qtalh --alarm-sound FILE`, controlled through standard input.
 bool isAlarmSoundPlayer(int argc, char** argv);

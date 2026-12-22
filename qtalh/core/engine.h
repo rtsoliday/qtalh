@@ -29,6 +29,9 @@ struct PvService {
     return false;
   }
   virtual void prepare(const QString&) = 0;
+  // Keeps a channel connection ready for global ACKT/ACKS without opening a
+  // value-write operation on read-only alarm channels (e.g. cancelled pva://).
+  virtual void prepareAck(const QString& name) { prepare(name); }
   virtual bool canWrite(const QString&) const = 0;
   virtual bool put(const QString&, double, WriteKind = WriteKind::Value) = 0;
   // True while this owner's monitor is certain to deliver another event soon:
@@ -82,6 +85,9 @@ struct State {
   bool severitySubmitted = false;
   // Cancel and filtered monitoring failures invalidate observation coverage.
   bool awaitingObservation = true;
+  // Releasing Disable while a reconnect update is pending defers the channel
+  // SEVRPV write until that observation arrives instead of writing a 0 blip.
+  bool deferredSeverityPv = false;
   // The alarm log shows this channel in ERROR. Releasing a mask can drop that
   // ERROR (see applyMask); the next event then logs the recovery, even NO_ALARM.
   bool errorLogged = false;

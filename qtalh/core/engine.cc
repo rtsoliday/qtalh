@@ -111,7 +111,7 @@ void Engine::monitor(Node* n) {
     return;
   if (states[n].mask[Cancel]) {
     // Cancel suppresses monitoring, but global ACKT still needs a connection.
-    if (options.global && !options.passive) pv->prepare(n->name);
+    if (options.global && !options.passive) pv->prepareAck(n->name);
     return;
   }
   pv->monitor(n->name, [this, n](Event e) { event(n, e); }, n);
@@ -237,10 +237,11 @@ bool Engine::startForce(Node* n) {
     runtime->inputs[i] = name;
     bool constant = false;
     double value = name.toDouble(&constant);
+    if (constant && !std::isfinite(value)) constant = false;
     runtime->values[i] = name.isEmpty() ? 0 : constant ? value
         : std::numeric_limits<double>::quiet_NaN();
     runtime->received[i] = runtime->values[i];
-    runtime->available[i] = name.isEmpty() || (constant && std::isfinite(value));
+    runtime->available[i] = name.isEmpty() || constant;
     if (!name.isEmpty() && !constant) subscriptions << i;
   }
   // Preserve variables assigned by stateful expressions, even across expression
@@ -418,6 +419,7 @@ void Engine::process(Node* n, Event e, qint64 time, int monitorSeverity) {
   e.acks = qBound(0, e.acks, 4);
   s.observedSeverity = monitorSeverity < 0 ? e.severity : qBound(0, monitorSeverity, 4);
   s.awaitingObservation = false;
+  s.deferredSeverityPv = false;
   s.value = e.value;
   if (options.global) {
     if (e.ackt >= 0) {
@@ -439,7 +441,8 @@ void Engine::process(Node* n, Event e, qint64 time, int monitorSeverity) {
     // used to silence ERROR and hide it in the unacknowledged filter. Latch
     // these errors locally without replacing the last IOC acknowledgement.
     if (s.observedSeverity == ErrorSeverity) {
-      if (!before.initialized || before.observedSeverity != ErrorSeverity || before.status != e.status)
+      if (!before.initialized || before.awaitingObservation ||
+          before.observedSeverity != ErrorSeverity || before.status != e.status)
         s.communicationUnack = true;
     } else {
       s.iocUnack = e.acks;
@@ -490,7 +493,14 @@ void Engine::process(Node* n, Event e, qint64 time, int monitorSeverity) {
     }
     if (!s.mask[Ack] && !options.global && (s.severity >= s.unack || s.mask[AckT]))
       s.unack = s.severity;
+  } else if (!s.mask[Disable] && before.deferredSeverityPv && options.global && !options.passive && pv) {
+    auto name = n->option("SEVRPV");
+    if (!name.isEmpty() && name != "-")
+      pv->put(name, s.severity, WriteKind::Severity);
   }
+  if (!transition && !s.mask[Disable] && before.awaitingObservation && !s.mask[Ack] &&
+      !options.global && (s.severity >= s.unack || s.mask[AckT]))
+    s.unack = s.severity;
   auto cause = ObservationCause::Processed;
   // A recovery filter may retain the alarm severity after the IOC has cleared.
   // Use the monitor state to distinguish automatic clears from acknowledgement.
@@ -776,6 +786,8 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
     s.mask[AckT] = old.mask[AckT];
     s.mask[Log] = old.mask[Log];
     if (mask[Cancel] || mask[Disable] || mask[Ack]) requestedAcknowledgements.remove(c);
+    if (mask[Cancel] || mask[Disable])
+      s.deferredSeverityPv = false;
     if (mask[Cancel]) {
       if (pendingAckValueActions.remove(c))
         logOperation(c, "Discarded pending ACKPV action after channel cancellation");
@@ -824,6 +836,13 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
         // record below with the value from before the outage.
         s.severity = s.status = s.iocUnack = 0;
         s.awaitingObservation = true;
+        if (old.mask[Disable]) s.deferredSeverityPv = true;
+      } else {
+        // Releasing NoAck while an event is pending leaves ERROR visible until
+        // that event arrives, but clears communicationUnack/unack. Mark
+        // awaitingObservation so a repeated outage before recovery still
+        // latches communicationUnack/unack instead of matching the old ERROR.
+        s.awaitingObservation = true;
       }
       s.unack = s.iocUnack;
     }
@@ -867,7 +886,8 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
         s.communicationUnack = false;
         logOperation(c, "Auto ack of transient alarms on enable");
       }
-      if (!mask[Cancel] && (mask[Disable] != old.mask[Disable] || restoredAlarm)) {
+      if (!mask[Cancel] && (mask[Disable] != old.mask[Disable] || restoredAlarm) &&
+          (mask[Disable] || !s.deferredSeverityPv)) {
         auto name = c->option("SEVRPV");
         if (!name.isEmpty() && name != "-")
           pv->put(name, mask[Disable] ? -1 : s.severity, WriteKind::Severity);
@@ -912,7 +932,7 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
     // startup ACKT setting still waiting for write access.
     if (pv && (pendingForceAckT.contains(acknowledgementIdentity(c->name)) ||
                (mask[Cancel] && options.global && !options.passive)))
-      pv->prepare(c->name);
+      pv->prepareAck(c->name);
     s.mask[Log] = mask[Log];
     propagate(c, old, ObservationCause::Suppression, restoredAlarm);
   });
@@ -1204,7 +1224,7 @@ void Engine::updatePresentation(Node* n, const State& before, bool notify) {
   }
   // ALH resets current-alarm silence on any changed audible unacknowledged
   // severity, including a downward transition with NoAckT.
-  if (notify && newB != oldB && newB >= document.beepSeverity) setSilenceCurrent(false);
+  if (notify && newB != oldB && newB >= qMax(1, document.beepSeverity)) setSilenceCurrent(false);
 }
 void Engine::rebuildPresentation() {
   for (auto n : document.nodes()) states[n].presentation = {};

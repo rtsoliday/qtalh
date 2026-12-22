@@ -51,6 +51,7 @@ protected:
   virtual void executeNameDrag(QDrag*);
   bool event(QEvent*) override;
   void currentChanged(const QModelIndex&, const QModelIndex&) override;
+  QModelIndex moveCursor(CursorAction, Qt::KeyboardModifiers) override;
   bool viewportEvent(QEvent*) override;
   void paintEvent(QPaintEvent*) override;
   void drawStyledRow(QPainter*, const QStyleOptionViewItem&, const QModelIndex&) const;
