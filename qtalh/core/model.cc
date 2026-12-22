@@ -174,6 +174,11 @@ QVector<Directive> keepDirectiveSources(const QVector<Directive>& before,
       d.source = old.source;
       d.sourceValue = old.sourceValue;
       result << d;
+    } else if (old.key == QLatin1String("FORCEPV") && list.size() == 1) {
+      // The forms expose only the first Force PV. Keep ignored lines and
+      // their comments for review. Clearing the field removes all of them
+      // so an ignored directive cannot become the controlling rule.
+      result << old;
     }
     // A removed value is dropped with the comments before it.
     if (last[old.key] == i)

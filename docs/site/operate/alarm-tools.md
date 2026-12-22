@@ -102,7 +102,8 @@ restore makes the same IOC writes as those commands:
   monitoring.
 
 Mask rows also list masks applied by an active Force PV, such as a maintenance
-interlock. Restoring one overrides the Force PV until its value next changes.
+interlock. Restoring a mask overrides it until the next force or reset on the
+channel or an ancestor group. An intermediate or repeated value has no effect.
 Check **Alarm Details** for the Force PV state before restoring masks in bulk.
 In local mode a restore writes nothing to the IOC; in passive mode (`-S`)
 **Restore Selected** is unavailable. Restoring beep severities and shelves never

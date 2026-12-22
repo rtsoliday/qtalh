@@ -81,6 +81,17 @@ reconfiguring its Force PV, or closing/reloading the engine, discards it. Succes
 settings are not replayed over subsequent IOC changes. Manual ACKT changes retain
 the existing explicit-retry behavior.
 
+QtALH 1.2.0 combines active `$FORCEPV` mask bits from a channel and all of
+its ancestor groups. ALH 1.2.35 applied the last force or reset to arrive.
+In QtALH, group `---T-` and channel `-D---` produce `-D-T-` in either order.
+Resetting either source leaves the other active. The configured mask
+returns after the last reset. An empty forced mask counts as active, so it
+can clear configured bits while preserving bits from other rules. Disabling
+or replacing a rule leaves any other active contributions in effect. With
+no other active rule, disabling alone leaves the displayed mask in place.
+A manual change overrides the display until the next applicable force or
+reset. Individual actions can still produce intermediate states as PVs connect.
+
 Mask parsing follows legacy `alSetMask`: only uppercase `C`, `D`, `A`, `T`,
 and `L` set bits; other characters are ignored. `$FORCEPV` retains the legacy
 PV/mask/force/reset order and numeric parsing defaults (force 1, reset 0).
@@ -96,9 +107,23 @@ so decimal and scientific-notation values survive saving, reloading, and editor 
 Force and reset values are saved in their shortest exact form (`0.3`, `1e-05`), so
 reset values of up to nine characters remain readable by legacy ALH; ALH truncates
 longer reset values, such as `1.2345e-06` or `1234567890`.
-Lowercase `ne` is accepted. Loaded directives are normalized to their effective
-values for runtime, editing, and saving. For example, `gate 0 1 -D---` becomes
-`gate ----- 1 0`; the misplaced mask is not moved to another field.
+Lowercase `ne` is accepted. The runtime and form fields use the effective
+values. Saving in source form preserves the original text of unchanged
+directives. A canonical export writes their effective values.
+
+The following file interpretations were checked against ALH 1.2.35 using
+an isolated IOC. QtALH preserves each one.
+
+| Input on one node | Effective behavior |
+| --- | --- |
+| `$FORCEPV gate 0 1 -D---` | `gate ----- 1 0`. The mask token `0` sets no bits. The invalid reset token defaults to 0. At 1 the rule applies an empty mask. At 0 it releases it. |
+| `$FORCEPV gate -D--- NE 0` | `gate -D--- 1 0`. Numeric scanning stops at `NE` in the force field. A change from 1 to 2 leaves Disable active. A change to 0 releases it. To reset on any departure from 1, use `gate -D--- 1 NE`. |
+| Two `$FORCEPV` lines on the same node | ALH subscribes only to the first. Changing only the second PV has no effect. QtALH warns and uses the first. This differs from two rules on separate nodes in the hierarchy. |
+
+The Properties and Force Process Variable dialogs edit the first `$FORCEPV`
+on a node. They preserve ignored duplicates and their comments when applying
+other edits or replacing the controlling rule. Clearing the Force PV name
+removes all `$FORCEPV` lines on that node so a duplicate cannot take over.
 
 A `FORCEPV CALC` directive requires a nonempty `FORCEPV_CALC` expression. This
 check runs after the entire configuration and its includes have been read, so

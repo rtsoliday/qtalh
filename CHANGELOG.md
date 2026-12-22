@@ -8,6 +8,18 @@ release is tagged `v<version>`.
 
 Changes since 1.1.0:
 
+- QtALH combines active Force PV mask bits from a channel and its ancestor
+  groups. For example, group `---T-` and channel `-D---` produce `-D-T-`
+  in either order. Resetting one rule leaves the others in effect. The
+  configured mask returns when the last rule resets. Legacy ALH applied
+  whichever force or reset arrived last.
+- Loading and `--validate` warn about overlapping and duplicate Force PVs,
+  unexpected mask and numeric fields, and startup differences from legacy
+  ALH. Warnings explain misplaced masks and `NE` values and identify which
+  duplicate rule takes effect. The editor preserves ignored Force PV lines
+  and their comments when editing the controlling rule. QtALH continues to
+  act on the first calculated zero and to interpret complete numeric inputs,
+  including `0`, as constants.
 - A slow start no longer raises false `NOT_CONNECTED` alarms. Missing PVs are
   reported once no other PV has connected for one second, as in ALH, instead of
   one second after each PV was requested. This also applies to reloads,

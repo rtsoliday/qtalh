@@ -1620,13 +1620,14 @@ private slots:
         parseConfig("GROUP NULL root\n$FORCEPV_CALC A + # invalid expression\n"));
   }
 
-  void forceOverlapWarningPreservesOrder() {
+  void forceOverlapResetPreservesActiveGroup() {
     for (bool groupFirst : {true, false}) {
       auto d = parseConfig("GROUP NULL root\n$FORCEPV groupGate D 1 0\nGROUP root branch\n"
                            "CHANNEL branch pv\n$FORCEPV gate D 1 0\n");
       QCOMPARE(d.warnings.size(), 1);
       QVERIFY(d.warnings.first().contains("Overlapping $FORCEPV on pv"));
       QVERIFY(d.warnings.first().contains("ancestor root"));
+      QVERIFY(d.warnings.first().contains("combines active mask bits"));
       FakePv pv;
       Engine e(d, {}, &pv);
       e.start();
@@ -1635,9 +1636,178 @@ private slots:
       if (!groupFirst) pv.numbers["groupGate"](1);
       auto n = d.channels()[0];
       e.event(n, {3, 2, 2, 1, "high"});
-      QCOMPARE(e.state(n).mask[Disable], !groupFirst);
-      QCOMPARE(e.presentation(n).unack, groupFirst ? 2 : 0);
+      QVERIFY(e.state(n).mask[Disable]);
+      QCOMPARE(e.presentation(n).unack, 0);
+      pv.numbers["gate"](1);
+      pv.numbers["groupGate"](0); // Both forced D. The channel still needs it.
+      QVERIFY(e.state(n).mask[Disable]);
+      pv.numbers["gate"](0);
+      QVERIFY(!e.state(n).mask[Disable]);
+      QCOMPARE(e.presentation(n).unack, 2);
     }
+  }
+  void forceOverlapCombinesNestedMasks() {
+    for (bool groupFirst : {true, false}) {
+      auto d = parseConfig("GROUP NULL root\n$FORCEPV rootGate T 0 1\n"
+                           "GROUP root branch\n$FORCEPV branchGate AL 1 0\n"
+                           "CHANNEL branch pv\n$FORCEPV gate D 0 1\n"
+                           "CHANNEL branch sibling D\nCHANNEL root other L\n");
+      FakePv pv;
+      Engine e(d, {}, &pv);
+      e.start();
+      auto n = d.channels()[0], sibling = d.channels()[1], other = d.channels()[2];
+      if (groupFirst) pv.numbers["rootGate"](0);
+      pv.numbers["gate"](0);
+      if (!groupFirst) pv.numbers["rootGate"](0);
+      QCOMPARE(e.state(n).mask.text(), QString("-D-T-"));
+      pv.numbers["branchGate"](1);
+      QCOMPARE(e.state(n).mask.text(), QString("-DATL"));
+      QCOMPARE(e.state(sibling).mask.text(), QString("--ATL"));
+      QCOMPARE(e.state(other).mask.text(), QString("---T-"));
+      pv.numbers["gate"](2); // Intermediate value retains the earlier force.
+      pv.numbers["gate"](std::numeric_limits<double>::quiet_NaN());
+      pv.numbers["rootGate"](1);
+      QCOMPARE(e.state(n).mask.text(), QString("-DA-L"));
+      QCOMPARE(e.state(other).mask.text(), QString("----L"));
+      pv.numbers["gate"](2);
+      pv.numbers["branchGate"](0);
+      QCOMPARE(e.state(n).mask.text(), QString("-D---"));
+      QCOMPARE(e.state(sibling).mask.text(), QString("-D---"));
+      pv.numbers["gate"](1);
+      QCOMPARE(e.state(n).mask.text(), QString("-----"));
+    }
+  }
+  void forceOverlapCalcAndEmptyMask() {
+    for (bool groupFirst : {true, false}) {
+      auto d = parseConfig("GROUP NULL root\n$FORCEPV system DT 0 1\n"
+                           "CHANNEL root current\n$FORCEPV CALC D 1 0\n"
+                           "$FORCEPV_CALC A<B\n$FORCEPV_CALC_A sample\n$FORCEPV_CALC_B 1\n"
+                           "CHANNEL root enabled D\n$FORCEPV CALC ----- 0 1\n"
+                           "$FORCEPV_CALC A+B\n$FORCEPV_CALC_A mode\n$FORCEPV_CALC_B 0\n");
+      FakePv pv;
+      Engine e(d, {}, &pv);
+      e.start();
+      auto current = d.channels()[0], enabled = d.channels()[1];
+      if (groupFirst) pv.numbers["system"](0);
+      pv.numbers["sample"](2);
+      pv.numbers["mode"](0);
+      if (!groupFirst) pv.numbers["system"](0);
+      QCOMPARE(e.state(current).mask.text(), QString("-D-T-"));
+      QCOMPARE(e.state(enabled).mask.text(), QString("-D-T-"));
+      pv.numbers["sample"](0);
+      pv.numbers["system"](1);
+      QCOMPARE(e.state(current).mask.text(), QString("-D---"));
+      QCOMPARE(e.state(enabled).mask.text(), QString("-----")); // Empty is an active mask.
+      pv.numbers["sample"](1);
+      pv.numbers["mode"](1);
+      QCOMPARE(e.state(current).mask.text(), QString("-----"));
+      QCOMPARE(e.state(enabled).mask.text(), QString("-D---"));
+      QVERIFY(!pv.numbers.contains("0"));
+    }
+  }
+  void forceOverlapManualOverrideAndRestart() {
+    auto d = parseConfig("GROUP NULL root\n$FORCEPV groupGate T 1 0\n"
+                         "CHANNEL root pv L\n$FORCEPV gate D 1 0\n");
+    FakePv pv;
+    Engine e(d, {}, &pv);
+    auto n = d.channels()[0];
+    e.start();
+    pv.numbers["groupGate"](1);
+    pv.numbers["gate"](1);
+    e.resetMask(n);
+    pv.numbers["groupGate"](1); // A repeat and an intermediate value do not act.
+    pv.numbers["gate"](2);
+    QCOMPARE(e.state(n).mask.text(), QString("----L"));
+    pv.numbers["groupGate"](0);
+    QCOMPARE(e.state(n).mask.text(), QString("-D---"));
+    pv.numbers["groupGate"](1);
+    QCOMPARE(e.state(n).mask.text(), QString("-D-T-"));
+    e.stop();
+    e.start();
+    pv.numbers["groupGate"](1); // A new subscription starts with no active child.
+    QCOMPARE(e.state(n).mask.text(), QString("---T-"));
+    pv.numbers["gate"](1);
+    QCOMPARE(e.state(n).mask.text(), QString("-D-T-"));
+    pv.numbers["groupGate"](0);
+    pv.numbers["gate"](0);
+    QCOMPARE(e.state(n).mask.text(), QString("----L"));
+  }
+  void forceOverlapCancelAndTimedNoAck() {
+    auto d = parseConfig("GROUP NULL root\n$FORCEPV maintenance C 1 NE\n"
+                         "CHANNEL root pv\n$FORCEPV gate D 1 0\n");
+    FakePv pv;
+    Engine e(d, {}, &pv);
+    e.start();
+    auto n = d.channels()[0];
+    e.noAck(n, true);
+    pv.numbers["maintenance"](1);
+    pv.numbers["gate"](1);
+    QCOMPARE(e.state(n).mask.text(), QString("CDA--"));
+    QVERIFY(!pv.alarms.contains("pv"));
+    pv.numbers["maintenance"](2);
+    QCOMPARE(e.state(n).mask.text(), QString("-DA--"));
+    QVERIFY(pv.alarms.contains("pv"));
+    pv.numbers["gate"](0);
+    QCOMPARE(e.state(n).mask.text(), QString("--A--"));
+    e.noAck(n, false);
+    QCOMPARE(e.state(n).mask.text(), QString("-----"));
+  }
+  void forceOverlapEditWithImmediateReset() {
+    auto d = parseConfig("GROUP NULL root\n$FORCEPV groupGate T 1 0\n"
+                         "CHANNEL root pv\n$FORCEPV gate D 1 0\n");
+    FakePv pv;
+    Engine e(d, {true}, &pv);
+    e.start();
+    auto n = d.channels()[0];
+    pv.numbers["groupGate"](1);
+    pv.numbers["gate"](1);
+    pv.writes.clear();
+    // Before the first alarm monitor, each automatic action submits ACKT.
+    // The cached value resets the edited rule immediately. Apply it just once.
+    e.configureForce(n, {{"FORCEPV", "gate D 0 1"}}, false);
+    QCOMPARE(e.state(n).mask.text(), QString("---T-"));
+    QCOMPARE(pv.writes.size(), 1);
+    QCOMPARE(pv.writes.first().value, 0.0);
+    pv.numbers["gate"](0);
+    QCOMPARE(e.state(n).mask.text(), QString("-D-T-"));
+    e.configureForce(n, {{"FORCEPV", "replacement L 1 0"}}, false);
+    QCOMPARE(e.state(n).mask.text(), QString("---T-"));
+    pv.numbers["replacement"](1);
+    QCOMPARE(e.state(n).mask.text(), QString("---TL"));
+  }
+  void forceOverlapEditsAndDeferredAckT() {
+    auto d = parseConfig("GROUP NULL root\n$FORCEPV groupGate T 1 0\n"
+                         "CHANNEL root pv\n$FORCEPV gate D 1 0\n");
+    FakePv pv;
+    Engine e(d, {true}, &pv);
+    e.start();
+    auto n = d.channels()[0], root = d.root.get();
+    e.event(n, {});
+    pv.writable = false;
+    pv.numbers["groupGate"](1);
+    pv.numbers["gate"](1);
+    pv.numbers["gate"](0);
+    e.setForceDisabled(n, true); // The group still owns the deferred T request.
+    pv.writes.clear();
+    pv.writable = true;
+    e.tick();
+    QCOMPARE(pv.writes.size(), 1);
+    QCOMPARE(pv.writes.first().kind, WriteKind::AckTransient);
+    QCOMPARE(pv.writes.first().value, 0.0);
+    e.event(n, {0, 0, 0, 0, "0"});
+    pv.numbers["gate"](1);
+    e.setForceDisabled(n, false);
+    QCOMPARE(e.state(n).mask.text(), QString("-D-T-"));
+    e.setForceDisabled(root, true);
+    QCOMPARE(e.state(n).mask.text(), QString("-D---"));
+    e.setForceDisabled(root, false);
+    QCOMPARE(e.state(n).mask.text(), QString("-D-T-"));
+    e.configureForce(n, {{"FORCEPV", "gate L 1 0"}}, false);
+    QCOMPARE(e.state(n).mask.text(), QString("---TL"));
+    e.configureForce(n, {}, false);
+    QCOMPARE(e.state(n).mask.text(), QString("---T-"));
+    pv.numbers["groupGate"](0);
+    QCOMPARE(e.state(n).mask.text(), QString("-----"));
   }
   void forceMigrationWarnings() {
     auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$FORCEPV gate 0 1 -D---\n"
@@ -1646,8 +1816,15 @@ private slots:
                          "$FORCEPV_CALC_A input\n$FORCEPV_CALC_B 0\n");
     QCOMPARE(d.warnings.size(), 5);
     QVERIFY(d.warnings[0].contains("Line 3: $FORCEPV on pv"));
-    QVERIFY(d.warnings[1].contains("duplicate"));
+    QVERIFY(d.warnings[0].contains("'-D---' in the reset field"));
+    QVERIFY(d.warnings[0].contains("mask '0' sets no bits"));
+    QVERIFY(d.warnings[0].contains("Parsed as gate ----- 1 0"));
+    QVERIFY(d.warnings[1].contains("is a duplicate"));
+    QVERIFY(d.warnings[1].contains("Ignoring duplicate -D--- 1 0"));
+    QVERIFY(d.warnings[1].contains("first directive wins (gate ----- 1 0)"));
+    QVERIFY(d.warnings[2].contains("NE in the force field"));
     QVERIFY(d.warnings[2].contains("Parsed as other -D--- 1 0"));
+    QVERIFY(d.warnings[2].contains("only 0 resets"));
     QVERIFY(d.warnings[3].contains("initial calculated zero"));
     QVERIFY(d.warnings[4].contains("constant zero"));
     QCOMPARE(d.channels()[0]->option("FORCEPV"), QString("gate ----- 1 0"));
@@ -3053,9 +3230,63 @@ $GUIDANCE https://example.invalid/guide
       QCOMPARE(parseConfig(writeConfig(d)).channels()[0]->mask.text(), i.value());
     }
   }
+  void legacyForceDirectiveActions() {
+    // ALH 1.2.35 file loading: mask is the second argument, NE belongs in
+    // the reset field, and only the first Force PV on a node is subscribed.
+    auto d = parseConfig("GROUP NULL root\nGROUP root branch\n$FORCEPV switch 0 1 -D---\n"
+                         "CHANNEL branch mask D\nCHANNEL root ne\n$FORCEPV drive D NE 0\n"
+                         "CHANNEL root duplicate\n$FORCEPV first D 0 1\n$FORCEPV second T 0 1\n");
+    FakePv pv;
+    Engine e(d, {}, &pv);
+    e.start();
+    auto mask = d.channels()[0], ne = d.channels()[1], duplicate = d.channels()[2];
+    QVERIFY(!pv.numbers.contains("second"));
+    pv.numbers["first"](0);
+    QCOMPARE(e.state(duplicate).mask.text(), QString("-D---"));
+    pv.numbers["first"](1);
+    QCOMPARE(e.state(duplicate).mask.text(), QString("-----"));
+    for (int v : {0, 1, 2, 0}) {
+      pv.numbers["switch"](v);
+      pv.numbers["drive"](v);
+      QCOMPARE(e.state(mask).mask[Disable], v == 0);
+      QCOMPARE(e.state(ne).mask[Disable], v != 0);
+    }
+  }
+  void legacyForceWarningsAndRoundTrip() {
+    const QString text = "GROUP NULL root\nGROUP root branch\n$FORCEPV switch 0 1 -D--- # switch polarity\n"
+                         "CHANNEL root pv\n$FORCEPV drive -D--- ne 2 # legacy tail\n"
+                         "$FORCEPV ignored ---T- 1 0\n"
+                         "CHANNEL root valid\n$FORCEPV active D 1 NE\n"
+                         "CHANNEL root other\n$FORCEPV normal D 1 bad\n";
+    auto d = parseConfig(text);
+    QCOMPARE(writeCheckedConfig(d, ConfigText::Source), text);
+    auto copy = parseConfig(writeCheckedConfig(d, ConfigText::Edit));
+    QCOMPARE(copy.warnings, d.warnings);
+    QCOMPARE(copy.warnings.size(), 4);
+    QVERIFY(copy.warnings[0].contains("mask '0' sets no bits"));
+    QVERIFY(copy.warnings[1].contains("only 0 resets"));
+    QVERIFY(copy.warnings[2].contains("Ignoring ignored ---T- 1 0"));
+    QVERIFY(copy.warnings[3].contains("unexpected mask or numeric field"));
+    // A failed force conversion also ignores a nonzero trailing reset.
+    QCOMPARE(copy.channels()[0]->option("FORCEPV"), QString("drive -D--- 1 0"));
+    auto normalized = parseConfig(writeConfig(copy));
+    QCOMPARE(normalized.warnings.size(), 1); // Only the duplicate remains.
+    QCOMPARE(normalized.root->children.back()->option("FORCEPV"), QString("switch ----- 1 0"));
+    FakePv pv;
+    Engine e(normalized, {}, &pv);
+    e.start();
+    QVERIFY(!pv.numbers.contains("ignored"));
+    for (int v : {1, 2}) {
+      pv.numbers["drive"](v);
+      pv.numbers["active"](v);
+    }
+    QVERIFY(e.state(normalized.channels()[0]).mask[Disable]);
+    QVERIFY(!e.state(normalized.channels()[1]).mask[Disable]);
+  }
   void legacyForceValues_data() {
     QTest::addColumn<QString>("input");
     QTest::addColumn<QString>("effective");
+    QTest::newRow("NE in force position") << "gate D NE 0" << "gate -D--- 1 0";
     QTest::newRow("linac order") << "gate 0 1 -D---" << "gate ----- 1 0";
     QTest::newRow("invalid force") << "gate D bad 2" << "gate -D--- 1 0";
     QTest::newRow("invalid reset") << "gate D 1 bad" << "gate -D--- 1 0";

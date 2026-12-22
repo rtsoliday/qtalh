@@ -86,8 +86,8 @@ are affected. Turning on **NoAck For One Hour** removes the acknowledgement
 requirement from the selected channel, or from every channel in the selected
 group, and starts a one-hour timer. Automatic forces and resets leave this
 suspension in effect. When the timer ends, each channel returns to the NoAck bit
-from the last automatic force or reset, or its configured setting if there was
-none. A manual NoAck change on one channel takes it out of the group timer.
+from the combined mask at the last automatic action, or its configured
+setting if no rule acted. A manual NoAck change on one channel takes it out of the group timer.
 Other mask changes remain. In global active mode (`-global` without `-S`),
 removing NoAck from an enabled channel also acknowledges an alarm that cleared
 meanwhile. QtALH writes the IOC ACKS and any `$ACKPV`. The toggle applies at once, and the dialog
@@ -291,7 +291,8 @@ every appearance:
   shelves that differ from the configuration, with Restore Selected. Restoring
   a mask, NoAck timer or Force PV acts like the matching Action command, so in
   global active mode it can write ACKT, ACKS, `$ACKPV` and `$SEVRPV`. Restoring
-  a mask set by an active Force PV overrides that Force PV.
+  a mask set by an active Force PV overrides it until the next applicable
+  force or reset.
   Failed `$ACKPV` submissions also appear here. **Retry ACKPV** submits one
   failed action per selected row without repeating ACKS; retries are explicit.
 - **Alarm Summary Panel…**: a tile per top-level group with alarm counts.
@@ -453,7 +454,7 @@ rather than applying them to the INCLUDE's parent group.
 | `$HEARTBEATPV` | `pv [interval_seconds [short_integer_value]]`; defaults 1 second and value 1. The first heartbeat in the facility, including includes, wins. Writes require global active mode. |
 | `$ACKPV` | `pv short_integer_value`; channel only. Written in global active mode whenever QtALH acknowledges the channel's alarm: on operator acknowledgement, and on the automatic acknowledgement of a cleared transient when Disable or NoAck is removed (see the mask notes above), including NoAck expiry and Force PV resets. An operator can also resubmit a previously refused value with Runtime Overrides **Retry ACKPV**; that retry is not an acknowledgement and does not check the channel's current alarm state. |
 | `$SEVRPV` | Output PV for the node's severity (0–4); disabled channels publish -1. Writes require global active mode. `-` leaves the output unset; the first real PV replaces earlier `-` placeholders and takes precedence over later directives. |
-| `$FORCEPV` | `pv mask [force_value [reset_value]]`; default force 1, reset 0. At force, apply the mask; at reset, restore configured channel masks. `NE` or a reset equal to force resets on leaving the force value. Applies to descendant channels for a group. The first value counts as a change, so a Force PV already at its reset value restores the configured masks at startup. In global active mode, a force or reset writes the resulting `T` bit to the IOC's ACKT, even without `-caputackt`: when it differs from the current ACKT, and always before that ACKT has been read. Removing Disable or NoAck can also acknowledge cleared transients (ACKS and `$ACKPV`). |
+| `$FORCEPV` | `pv mask [force_value [reset_value]]`; default force 1, reset 0. A force adds this rule's mask to the active masks on each affected channel. A reset releases only this rule. `NE` or a reset equal to force resets on leaving the force value. Group rules apply to descendant channels. The first value counts as a change, including a reset at startup. In global active mode, a force or reset writes the resulting `T` bit to the IOC's ACKT, even without `-caputackt`: when it differs from the current ACKT, and always before that ACKT has been read. Removing Disable or NoAck can also acknowledge cleared transients (ACKS and `$ACKPV`). |
 | `$FORCEPV_CALC` | EPICS CALC expression required when the FORCEPV name is `CALC`. |
 | `$FORCEPV_CALC_A` through `$FORCEPV_CALC_L` | Numeric constants or PV inputs for CALC, twelve as in EPICS. Legacy ALH reads only A through F, and its calculation reads undefined values for G through L, so loading and `--validate` warn when G through L are used. An input is a constant only when the whole token is a number (`0`, `-2`, `2e0`); other tokens, including names beginning with a digit such as `1ID:gate`, are PVs. ALH used a token's leading number instead (see the [compatibility inventory](qtalh-compatibility.md)). Unspecified inputs default to zero; all named PV inputs must become available before evaluation. |
 | `$SEVRCOMMAND` | `UP_severity command` or `DOWN_severity command`, matching direction and destination severity; `ANY` matches any change in that direction, `UP_ALARM` matches leaving NO_ALARM. QtALH warns on load and during `--validate` that `DOWN_ALARM` never runs. Use `DOWN_NO_ALARM` when an alarm clears or `DOWN_ANY` for any decrease. Channel startup is evaluated from ERROR, matching ALH. Repeat to add commands. |
@@ -463,12 +464,19 @@ rather than applying them to the INCLUDE's parent group.
 | `$NOTIFY_WEBHOOK` | `name https-url\|env:VARIABLE [bearer=env:VARIABLE]`; a webhook destination for the whole file. QtALH only. |
 | `$NOTIFY` | `severity [delay:]destination[,destination...] [delay:destination...] [pv=wildcard] [cooldown=seconds] [resolution] [name=text]`; a subscription for the node and everything beneath it. The first stage defaults to no delay; each later stage needs a delay in seconds, increasing. QtALH only. |
 
-Before migrating a file, run `qtalh --validate`. An overlapping group and
-descendant `$FORCEPV` can give different results depending on input order.
-The last force or reset that acts replaces the mask. An unchanged sample
-does not reapply a rule. Review both orders with the equipment owner.
-The validator also flags duplicate rules, unexpected mask or numeric fields,
-and zero values that can behave differently at startup. QtALH uses numeric
+Before migrating a file, run `qtalh --validate`. QtALH combines the active
+`$FORCEPV` masks of a channel and all its ancestor groups. If a group forces
+`---T-` and a channel forces `-D---`, the result is `-D-T-` in either order.
+Resetting the channel leaves `---T-`. When the last rule resets, the channel
+returns to its configured mask. An active `-----` contributes no bits and
+can clear a configured mask. It cannot clear another active rule's bits.
+
+An unchanged sample does not reapply a rule. A manual override lasts until
+the next applicable force or reset. Legacy ALH replaces the entire mask at
+each action, so compare the effects of these overlaps before cutover.
+Only the first `$FORCEPV` on the same node applies. The validator also flags
+duplicates, unexpected mask or numeric fields, and zero values that can
+behave differently at startup. QtALH uses numeric
 zero as a constant and acts on the first calculated zero. Legacy ALH can
 look for a PV named `0` or skip the first zero result.
 

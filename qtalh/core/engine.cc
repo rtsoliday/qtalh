@@ -180,6 +180,7 @@ struct Engine::ForceRuntime {
   // Stable, per-input owners let editing A leave B's subscription untouched.
   std::array<unsigned, ForceCalcInputs> generation{};
   bool resultValid = false;
+  bool applied = false; // A sample has forced or reset the current rule.
   double result = -999;
 };
 void Engine::stopForce(Node* n) {
@@ -200,10 +201,12 @@ bool Engine::startForce(Node* n) {
   bool fresh = !runtime || runtime->source != source;
   if (fresh) {
     stopForce(n);
+    states[n].forceCurrent = -999;
     runtime = std::make_shared<ForceRuntime>();
     runtime->source = source;
     forces.insert(n, runtime);
   }
+  runtime->applied = false;
   std::weak_ptr<ForceRuntime> weak = runtime;
   if (source != "CALC") {
     if (fresh)
@@ -320,6 +323,7 @@ void Engine::stop() {
   if (running && pv)
     pv->clear();
   forces.clear();
+  activeForceMasks.clear();
   running = false;
 }
 void Engine::logOperation(Node* n, const QString& s, OperationKind kind) {
@@ -752,8 +756,33 @@ bool Engine::retryAckValue(quint64 id) {
   logOperation(n, "Explicit ACKPV retry submitted (ACKS was not repeated)");
   return true;
 }
+bool Engine::applyForceMasks(Node* n, bool remainingOnly) {
+  bool failed = false;
+  eachChannel(n, [&](Node* c) {
+    // Combine the active rules on this path, never the previously displayed
+    // mask. A reset removes only its source. An empty force still overrides
+    // the file mask, for example to enable a normally disabled channel.
+    Mask combined;
+    Node* owner = nullptr;
+    for (auto source = c; source; source = source->parent) {
+      const auto it = activeForceMasks.constFind(source);
+      if (it == activeForceMasks.cend()) continue;
+      for (int bit = Cancel; bit <= Log; ++bit)
+        combined[bit] |= it.value()[bit];
+      // A pending T request must survive disabling an unrelated rule.
+      if (!owner || it.value()[AckT]) owner = source;
+    }
+    // Disabling or editing a Force PV is not a reset. Preserve the applied
+    // mask on standalone rows until the next force or operator action.
+    if (remainingOnly && !owner) return;
+    failed |= applyMask(c, owner ? combined : c->mask, true, owner ? owner : n, false);
+  });
+  return failed;
+}
 void Engine::setMask(Node* n, Mask requested, bool automatic, bool ackTRequested) {
-  const bool failed = applyMask(n, requested, automatic, automatic ? n : nullptr, ackTRequested);
+  if (automatic) activeForceMasks.insert(n, requested);
+  const bool failed = automatic ? applyForceMasks(n)
+                                : applyMask(n, requested, false, nullptr, ackTRequested);
   logOperation(n, QString(automatic ? "Force Mask " : "Change Mask ") + requested.text() +
       (failed ? " (ACKT write failed; previous setting retained)" : ""),
       automatic ? (n->group ? OperationKind::ForceGroupMask : OperationKind::ForceMask)
@@ -988,9 +1017,14 @@ void Engine::retryForceWrites() {
 }
 void Engine::resetMask(Node* n, bool automatic) {
   bool failed = false;
-  eachChannel(n, [&](Node* c) {
-    failed |= applyMask(c, c->mask, automatic, automatic ? n : nullptr, false);
-  });
+  if (automatic) {
+    activeForceMasks.remove(n);
+    failed = applyForceMasks(n);
+  } else {
+    eachChannel(n, [&](Node* c) {
+      failed |= applyMask(c, c->mask, false, nullptr, false);
+    });
+  }
   logOperation(n, QString(automatic ? "Force PV Reset Mask" : "Reset Mask") +
       (failed ? " (ACKT write failed; previous setting retained)" : ""),
       n->group ? OperationKind::ChangeGroupMask : OperationKind::ChangeMask);
@@ -1089,6 +1123,9 @@ void Engine::forceValue(Node* n, double value, bool received) {
   else if ((ne && (previous == -999 || equal(previous, forced)) && !equal(value, forced)) ||
            (!ne && equal(value, reset)))
     resetMask(n, true);
+  else
+    return;
+  if (auto runtime = forces.value(n)) runtime->applied = true;
 }
 void Engine::configureForce(Node* n, const QVector<Directive>& directives, bool disabled) {
   // Copy before modifying the node: callers may pass n->directives itself.
@@ -1110,6 +1147,7 @@ void Engine::configureForce(Node* n, const QVector<Directive>& directives, bool 
     return; // In particular, do not discard a pending automatic ACKT write.
   }
   discardForceWrites(n);
+  const bool wasActive = activeForceMasks.remove(n);
   // Unchanged Force PV directives keep their place and text as written.
   QVector<Directive> next;
   for (const auto& d : n->directives)
@@ -1119,6 +1157,10 @@ void Engine::configureForce(Node* n, const QVector<Directive>& directives, bool 
   states[n].forceCurrent = -999;
   markForceDisabled(n, disabled);
   if (!startForce(n)) reapplyForce(n);
+  // A new subscription may still be waiting for its first sample. Reconcile
+  // after evaluating the replacement to avoid briefly releasing its bits.
+  const auto runtime = forces.value(n);
+  if (wasActive && (!runtime || !runtime->applied)) applyForceMasks(n, true);
   // ALH audits Force PV Apply with codes 9/10 even without a mask transition.
   // Other/code 0 would retain the file record but omit database delivery.
   logOperation(n, "Change Force PV " + n->option("FORCEPV"),
@@ -1126,9 +1168,13 @@ void Engine::configureForce(Node* n, const QVector<Directive>& directives, bool 
 }
 void Engine::setForceDisabled(Node* n, bool disabled) {
   if (states[n].forceDisabled == disabled) return;
-  if (disabled) discardForceWrites(n);
   markForceDisabled(n, disabled);
-  if (!disabled) reapplyForce(n);
+  if (disabled) {
+    discardForceWrites(n);
+    if (activeForceMasks.remove(n)) applyForceMasks(n, true);
+  } else {
+    reapplyForce(n);
+  }
   // Enable/disable-only Apply uses the same legacy Force PV audit codes.
   logOperation(n, disabled ? "Disable Force PV" : "Enable Force PV",
                n->group ? OperationKind::ForceGroupMask : OperationKind::ForceMask);

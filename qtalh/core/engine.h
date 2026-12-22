@@ -273,6 +273,9 @@ private:
   struct ForceRuntime;
   // Editable directives do not own live CALC variables or subscription lifetimes.
   QHash<Node*, std::shared_ptr<ForceRuntime>> forces;
+  // Presence denotes an active force, even for a mask with no bits set.
+  QHash<Node*, Mask> activeForceMasks;
+  bool applyForceMasks(Node*, bool remainingOnly = false);
   bool applyMask(Node*, Mask, bool automatic, Node* forceSource, bool ackTRequested);
   int forceDisabledCount = 0;
   void markForceDisabled(Node*, bool);

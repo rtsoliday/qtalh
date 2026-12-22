@@ -33,15 +33,11 @@ configured mask. **Close** (or **Dismiss** in the classic appearance) closes the
 dialog without undoing changes already applied.
 
 **NoAck for One Hour** stays in effect across automatic force and reset events.
-At expiry, the most recent automatic NoAck setting applies, or the channel's
-configured setting if no rule acted. A manual change to NoAck on a descendant
+At expiry, the NoAck bit from the last combined automatic mask applies, or
+the channel's configured setting if no rule acted. A manual change to NoAck on a descendant
 takes it out of the group timer.
 
 ## Configure a Force PV
-
-Check `qtalh --validate` warnings before using a group rule and a descendant
-rule together. Their order of arrival matters. The last force or reset to act
-replaces the mask. Repeated values do not reapply it.
 
 To apply a mask automatically when another PV reaches a value, add a `$FORCEPV` directive to the target group or channel:
 
@@ -51,9 +47,25 @@ CHANNEL Facility example:pressure -----
 $FORCEPV example:maintenance -D--- 1 0
 ```
 
-When `example:maintenance` becomes 1, Disable is applied. When it becomes 0, the configured channel mask is restored. A group Force PV acts on descendant channels. Use `NE` as the reset value to restore the mask when the force value is left.
+When `example:maintenance` becomes 1, QtALH disables the channel. At 0 it
+releases that rule. A change from 1 to 2 leaves the rule active. Use `NE`
+in the reset field to release the rule on any departure from 1.
 
-The first value counts as a change: if the Force PV is already at its reset value, the configured masks are restored at startup. In global active mode (`-global` without `-S`), forcing and resetting can write to the IOC with nobody acknowledging:
+A channel inherits active Force PVs from all its ancestor groups. QtALH
+combines their mask bits with the channel's active rule. For example, if
+the group forces `---T-` and the channel forces `-D---`, the result is
+`-D-T-` in either order. A reset removes only the resetting rule's bits.
+If two rules request Disable, the channel stays disabled until both release it.
+The configured mask returns when the last rule resets. An active `-----`
+can clear the configured mask while preserving every other active rule's bits.
+
+Run `qtalh --validate` to find overlaps. Legacy ALH applied whichever force
+or reset acted last. Both programs use only the first `$FORCEPV` on a single
+node. Repeated values do not reapply a rule. The first value counts as a
+change, including a reset at startup.
+
+In global active mode (`-global` without `-S`), a force or reset can write to
+the IOC without an operator acknowledgement.
 
 - The resulting NoAckT setting is written to each channel's ACKT when it differs from the current ACKT, and always before that ACKT has been read. This happens without `-caputackt` and can change an ACKT that other clients share.
 - When Disable or NoAck is removed, an alarm that has already cleared but is still unacknowledged is acknowledged automatically: QtALH writes the IOC ACKS and the channel's `$ACKPV`. Expiry of NoAck for One Hour and Runtime Overrides **Restore Selected** do the same.
@@ -68,6 +80,17 @@ Apply, Cancel and Close stay visible.
 The screenshot shows the repository's synthetic CALC example with Disable selected
 and an `NE` reset, rather than the literal-PV example above.
 
+## Review legacy Force PV warnings
+
+The fields are `pv mask force reset`. Check the effective rule shown by
+`qtalh --validate` before editing a legacy file.
+
+| Input after the PV name | What to check |
+| --- | --- |
+| `0 1 -D---` | The effective rule is `----- 1 0`. At 1 it applies an empty mask. Confirm which switch value should disable the equipment before moving `-D---`. |
+| `-D--- NE 0` | The effective rule is `-D--- 1 0`. A change from 1 to 2 leaves Disable active. Use `-D--- 1 NE` only if every departure from 1 should reset it. |
+| Multiple `$FORCEPV` lines on one node | The warning names the controlling and ignored rules. Editing the first preserves the other lines and comments. Clearing the name removes all of them. If both PVs should contribute, confirm the intended condition before defining a single CALC rule. |
+
 ## Use an expression
 
 A calculated Force PV requires an expression. Inputs A–L can be constants or PV names:
@@ -80,7 +103,7 @@ $FORCEPV_CALC A>0
 $FORCEPV_CALC_A example:maintenance
 ```
 
-Evaluation waits until all named PV inputs are available. Constants can evaluate immediately; omitted inputs are zero. The main-window footer shows the facility-wide count of disabled Force PVs.
+Evaluation waits until all named PV inputs are available. Constants can evaluate immediately. Omitted inputs are zero. QtALH acts on the first valid result, including zero. The main-window footer shows the facility-wide count of disabled Force PVs.
 
 Inputs G–L are a QtALH extension: legacy ALH ignores them, and its calculation reads undefined values for them (it keeps only six inputs), so a file that legacy ALH must also read should use only A–F. Loading such a file and `qtalh --validate` print a compatibility warning for each G–L input.
 

@@ -1280,6 +1280,37 @@ private slots:
     });
     QTRY_VERIFY(delivered); QTRY_VERIFY(!worker);
   }
+  void forceDuplicateSurvivesFormEdits() {
+    const QString ignored = "# Retain for operations review\n$FORCEPV  second T 1 0 # unused\n";
+    for (bool editor : {true, false}) {
+      auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$FORCEPV first D 0 1\n" + ignored);
+      auto w = std::make_unique<Window>(std::move(d), options(editor), false);
+      auto view = w->findChild<QTreeView*>("groupContents");
+      view->setCurrentIndex(view->model()->index(0, 2));
+      for (auto a : w->findChildren<QAction*>())
+        if (a->text() == (editor ? "Properties Window" : "Force Process Variable...")) a->trigger();
+      auto dialog = w->findChild<QDialog*>(editor ? "propertiesDialog" : "forcePvDialog");
+      QVERIFY(dialog);
+      if (editor)
+        dialog->findChild<QLineEdit*>("propertyALIAS")->setText("New label");
+      else
+        dialog->findChild<QLineEdit*>("forcePvName")->setText("replacement");
+      dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Apply)->click();
+      QTemporaryDir dir;
+      w->saveTo(dir.filePath("saved"));
+      auto saved = loadConfig(dir.filePath("saved"));
+      auto n = saved.channels()[0];
+      if (editor) QCOMPARE(n->label(), QString("New label"));
+      QCOMPARE(n->option("FORCEPV"), editor ? QString("first -D--- 0 1") : QString("replacement -D--- 0 1"));
+      QVERIFY(writeConfig(saved, ConfigText::Source).contains(ignored));
+      QCOMPARE(saved.warnings.size(), 1);
+      QVERIFY(saved.warnings.first().contains("Ignoring second ---T- 1 0"));
+      // Clearing the rule must never promote the ignored PV to active duty.
+      Engine e(saved);
+      e.configureForce(n, {}, false);
+      QVERIFY(parseConfig(writeConfig(saved, ConfigText::Source)).channels()[0]->option("FORCEPV").isEmpty());
+    }
+  }
   void forceResetThroughEditorAndRuntime() {
     for (bool editor : {false, true}) {
       QTemporaryDir dir;

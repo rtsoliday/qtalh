@@ -127,8 +127,8 @@ public:
         const auto ancestor = parent->option("FORCEPV");
         if (ancestor.isEmpty()) continue;
         doc.warnings << QString("Overlapping $FORCEPV on %1 (%2) and ancestor %3 (%4). "
-                                "The last force or reset to act replaces the whole mask. "
-                                "Arrival order can change which alarms are suppressed.")
+                                "QtALH combines active mask bits. A reset releases only its own rule. "
+                                "Legacy ALH replaces the entire mask in arrival order.")
                             .arg(n->name, rule.join(' '), parent->name, ancestor);
       }
     }
@@ -582,19 +582,31 @@ public:
             fail("FORCEPV force value must be finite");
           if (!ne && !std::isfinite(reset))
             fail("FORCEPV reset value must be finite or NE");
-          value = args[0] + " " + Mask::parse(args.value(1)).text() + " " +
+          const auto mask = Mask::parse(args.value(1)).text();
+          value = args[0] + " " + mask + " " +
                   QString::number(forced, 'g', QLocale::FloatingPointShortest) + " " +
                   (ne ? QString("NE") : QString::number(reset, 'g', QLocale::FloatingPointShortest));
           static const QRegularExpression invalidMask("[^-CDATL]");
           bool validForce = true, validReset = true;
           if (args.size() > 2 && !args[2].startsWith('#')) args[2].toDouble(&validForce);
           if (args.size() > 3 && !args[3].startsWith('#') && !ne) args[3].toDouble(&validReset);
-          if (invalidMask.match(args.value(1)).hasMatch() || !validForce || !validReset)
-            warnForce("has an unexpected mask or numeric field. Parsed as " + value);
-          if (!current->option(name).isEmpty())
-            warnForce("is a duplicate. The first directive wins (" + current->option(name) + ").");
-          else if (args[0] == "CALC" && forced == 0)
-            warnForce("applies the force on an initial calculated zero. Legacy ALH can skip this first result.");
+          const auto first = current->option(name);
+          if (!first.isEmpty()) {
+            warnForce("is a duplicate. Ignoring " + value + ". The first directive wins (" + first + ").");
+          } else {
+            // Explain the ALH interpretation without inferring switch polarity
+            // or changing an exact reset into a reset on any departure.
+            if (args.value(2).compare("NE", Qt::CaseInsensitive) == 0)
+              warnForce("has NE in the force field. Parsed as " + value +
+                        ". After forcing at 1, only 0 resets this rule. Use 1 NE to reset on any departure from 1.");
+            else if (!validReset && validForce && mask == "-----" && !invalidMask.match(args[3]).hasMatch())
+              warnForce("has '" + args[3] + "' in the reset field. The mask '" + args[1] +
+                        "' sets no bits. Parsed as " + value + ". Verify switch polarity before moving the mask.");
+            else if (invalidMask.match(args.value(1)).hasMatch() || !validForce || !validReset)
+              warnForce("has an unexpected mask or numeric field. Parsed as " + value);
+            if (args[0] == "CALC" && forced == 0)
+              warnForce("applies the force on an initial calculated zero. Legacy ALH can skip this first result.");
+          }
         }
         if (name == "FORCEPV_CALC") {
           auto valid = [](const QString& expression) {
