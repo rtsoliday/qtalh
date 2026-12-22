@@ -49,7 +49,13 @@ QtALH monitors those PVs and treats `0` as the constant zero, so a migrated
 calculation can apply or reset masks differently. Check inputs that begin with
 a digit.
 
-Value-only CA updates refresh the displayed value without adding alarm-log records.
+As in ALH, a Channel Access channel is monitored for alarm changes only
+(`DBE_ALARM`), so a value that changes without an alarm change causes no network
+traffic. The value in lists and logs is therefore the one at the last alarm
+change. Alarm Details, which ALH does not have, reads the current value while it
+is open. Force PV and CALC inputs are monitored for value changes. pvAccess has no
+such choice: `pva://` channels receive every value change, which refreshes the
+displayed value without adding alarm-log records.
 Global ACKS/ACKT changes remain logged, including IOC confirmations of operator
 mask changes. Re-enabling a disabled channel runs its severity commands for the
 active severity; removing NoAck or Disable acknowledges cleared global transients.
@@ -80,6 +86,9 @@ An invalid force value stops numeric parsing; an invalid reset value becomes 0.
 QtALH rejects nonfinite numeric results (`NaN`, infinity, and overflow), unlike
 ALH, because a nonfinite reset can leave a force mask applied indefinitely.
 Use a finite reset value or `NE`; valid finite values retain their existing behavior.
+This applies to the numbers in a configuration. While running, a Force PV whose own
+value becomes `NaN` or infinite differs from the force value, so it releases an
+`NE` mask, as in ALH. A Force PV that disconnects leaves the mask as it was.
 Reset numbers use the complete token, extending ALH's nine-character reset field
 so decimal and scientific-notation values survive saving, reloading, and editor actions.
 Force and reset values are saved in their shortest exact form (`0.3`, `1e-05`), so
@@ -157,8 +166,8 @@ when the PV becomes writable or a write to it succeeds. A `pva://` output that
 is not connected behaves the same way; its outage ends when the PV connects or a
 write to it completes. A severity written before its output's first connection
 after a load is replayed when the output connects with write access. It is
-reported if the output misses its one-second connection deadline or connects
-without write access. Legacy ALH was silent
+reported if the output misses its connection deadline (see Timer ordering) or
+connects without write access. Legacy ALH was silent
 for a disconnected severity PV and logged every write refused for lack of
 access.
 
@@ -292,8 +301,12 @@ valid. Legacy ALH reads line by line: it logs an `Input error` for a line it
 cannot use, or silently ignores the problem, and loads the rest of the file.
 QtALH can therefore reject a file that ALH has run for years. At startup and
 with `--validate`, QtALH prints the first problem and exits with status 1, so
-no alarms are monitored until the file is corrected. GUI Open/Insert and
-broadcast reloads report the error and keep the current configuration.
+no alarms are monitored until the file is corrected. At startup it first shows
+the problem in a window and waits for **Close**, because desktop launchers
+discard printed errors; `--validate`, conversions and the `offscreen` platform
+never do. An unsupported command-line option is reported the same way. GUI
+Open/Insert and broadcast reloads report the error and keep the current
+configuration.
 Examples of lines that ALH tolerates but QtALH rejects:
 
 | Line | Legacy ALH | QtALH |
@@ -308,7 +321,16 @@ Examples of lines that ALH tolerates but QtALH rejects:
 | Severity with a suffix, such as `$BEEPSEVR MAJOR_ALARM` or `UP_MAJOR_ALARM` | Prefix match (`MAJOR`) | `Unknown severity` |
 | `$SEVRCOMMAND` trigger without `UP_`/`DOWN_`, or with an unknown severity | Usually runs as `ANY` (downward if the trigger starts with `D`) | Trigger or severity error |
 | `$STATCOMMAND` with an unknown status | Stored; never runs | `Unknown status command trigger` |
+| `$COMMAND` or another directive without its value | An empty `$COMMAND` is stored and hides a later one; most others are logged and skipped | `Missing directive value` |
+| `$ALARMCOUNTFILTER` with text or a negative time, such as `$ALARMCOUNTFILTER x 5` | Uses the numbers up to the first bad one, and 1 for the rest | `Invalid count filter` |
+| `$SEVRCOMMAND` or `$STATCOMMAND` with a trigger but no command | Stored with an empty command | `Command requires trigger and command text` |
+| `$FORCEPV CALC` without a `$FORCEPV_CALC` expression | The mask is never forced | `FORCEPV CALC requires a FORCEPV_CALC expression` |
+| More than 50 group levels | Loads; the tree's connecting lines stop at that depth | `Group nesting exceeds 50 levels` |
 | `INCLUDE` naming a FIFO or a device | A FIFO blocks until a writer opens it; a device such as `/dev/zero` never finishes | `Include is not a regular file` |
+
+An `$ALIAS` without text is accepted with a warning, and the PV or group name is
+shown. ALH shows an empty label, and ignores a later `$ALIAS` for the same entry.
+The line is kept when the file is saved.
 
 ALH applies directives that follow a skipped declaration to an earlier group or
 channel, so review them when correcting the declaration. Before migrating, run
@@ -332,7 +354,7 @@ ALH already skips; silently ignored lines produce no entry.
 | Group/channel properties, cut/copy/paste/clear, undo/redo | Editor and snapshot model | Add/undo/redo/save and cross-window clipboard tests; properties dialog smoke test |
 | Reports and printing | Text report, QPrinter | Implemented; actual paper output unverified |
 | Guidance URL/file/text, related processes, help | QDesktopServices, detached QProcess | Guidance dialog tested; external browser/command integration needs operator review |
-| Beep and audio files, including Ogg/Vorbis | QApplication beep, QMediaPlayer | Threshold logic tested; bundled tests/alarm.ogg played twice muted through the alarm callback; Linux Qt 5 repeated-beep duration matched ALH/SoX in an output-monitor recording (see tests/README.md); physical speaker output unverified |
+| Beep and audio files, including Ogg/Vorbis | QApplication beep; QMediaPlayer in a separate `qtalh --alarm-sound` process, as ALH runs `play` | Threshold logic tested; bundled tests/alarm.ogg played twice muted through the alarm callback; a player that hangs is replaced and the bell rings meanwhile, tested with a stand-in and on Linux with a sound server that never answers; Linux Qt 5 repeated-beep duration matched ALH/SoX in an output-monitor recording (see tests/README.md); physical speaker output unverified |
 | Main/runtime fonts, geometry, display | options.cc and Window | Options parsed; screenshot checks at fixed scale |
 | Master/slave lock and message/stop-logging/reload broadcast | services/logging.cc | Legacy-format broadcast/reload/stop messages; native POSIX lock handoff and shared-window lock lifetime tests |
 | Alarm/opmod files, bounded rotation, dated names, XML-ish format | services/logging.cc | File logging, bounded rotation, and dated/XML tests |
@@ -594,13 +616,24 @@ its reported path. Plain and dated log switching are covered by regression tests
 Related-process menus retain the legacy handling of leading, trailing and
 repeated `!` delimiters, and reject incomplete label/command pairs.
 
-Unlike ALH, which passes command text unchanged to the shell, QtALH replaces a
-leading executable whose basename is `medm` or `medm.exe` (bare, quoted, or an
+Unlike ALH, which passes command text unchanged to the shell, QtALH replaces an
+executable whose basename is `medm` or `medm.exe` (bare, quoted, or an
 absolute path such as a site wrapper) with `qtedm` resolved from `PATH`,
-preserving the arguments. This applies to `$COMMAND`, `$SEVRCOMMAND`, and
+preserving the arguments. It does so at the start of the text and after each
+unquoted `;`, `&`, `|` or line break, so `medm a.adl & medm b.adl &` starts
+`qtedm` twice. This applies to `$COMMAND`, `$SEVRCOMMAND`, and
 `$STATCOMMAND`; the configuration text is unchanged, and the P tooltip shows
 the effective command. A command whose first word is not `medm`, such as
 `exec /opt/site/bin/medm ...`, is passed unchanged.
+
+ALH counts `$ALARMCOUNTFILTER` alarms in whole clock seconds, so alarms almost one
+second further apart than the configured time can still count. QtALH does the same.
+
+As in ALH, **File → Close** in the main window hides it, and the compact window's
+title begins with the facility name, so that several systems can be told apart in a
+task bar. Under `-mainwindow`, where hiding would leave nothing to bring it back,
+Close asks to exit. A desktop logout ends QtALH without a question; only an editor
+with unsaved changes asks, and can cancel the logout.
 
 Broadcast senders retain exclusive ownership for the delivery interval, including
 between windows in the same process. Attempts to overwrite a pending broadcast
@@ -776,6 +809,12 @@ output values. An earlier callback can cancel a later pending timeout. Alarm
 records retain the original event timestamps; shelving retains its separate
 absolute wall-clock expiration.
 
+A PV is reported as missing one second after it was requested, or later if other
+PVs are still making their first connection: as at ALH startup, the report waits
+until none has connected for one second. ALH shows no window during that wait;
+QtALH opens at once and shows each unconnected PV as `<NO_ALARM,ERROR>`, without
+sound or an unacknowledged alarm, until then. Reconnections do not extend the wait.
+
 Channel Access connection deadlines use monotonic time for startup, Add after
 Cancel, and numeric Force PV inputs. System-clock adjustments cannot delay the
 missing-PV ERROR latch or cause these intervals to expire early.
@@ -865,6 +904,18 @@ passive mode prevents retry. This also covers automatic transient acknowledgemen
 Read-access loss, disconnection, and Cancel invalidate cached CA alarm events. Recovery
 waits for fresh monitored data, avoiding replay of stale alarms and their commands or
 severity outputs. Write-only access loss retains readable, current observations.
+
+After an IOC reboot, a Force PV can release a mask before the channels it masked
+have sent their current alarms. ALH restores each channel's pre-outage alarm on
+reconnection, so it shows no ERROR then. QtALH does not replay old alarms; it
+shows such a channel as NO_ALARM until its current alarm arrives, without a second
+log record, command or unacknowledged ERROR for the finished outage. If the outage
+was logged, the current alarm is logged even when it is NO_ALARM, so the log shows
+the recovery. A channel masked and released before its first connection is treated
+the same way. If a filtered channel's NO_ALARM has already arrived
+and its ERROR is only waiting out the filter time, releasing a Disable ends the
+ERROR and logs the recovery at once. Releasing a mask from a PV that is still
+disconnected reports its ERROR, as in ALH.
 
 A failed CA alarm monitor callback also invalidates the observation. ALH reports
 "alCaNewAlarmEvent failed" in its operation log and warning popup but keeps the
@@ -1058,8 +1109,8 @@ condition name (`pva2pva` `mapStatus`), so QtALH falls back on the PVA alarm
 status: `DRIVER` (which QSRV also uses for `UDF` and `TIMEOUT`) gives `COMM`,
 `UNDEFINED` gives `UDF`, and others give `SOFT`. Displayed and logged status
 and `$STATCOMMAND` then differ from CA; for example, `LINK` with `AMSG`
-`field INP` becomes `SOFT`. Missing PVs report `NOT_CONNECTED` after one
-second, as with CA. Force
+`field INP` becomes `SOFT`. Missing PVs report `NOT_CONNECTED` after the same
+wait as with CA; the two protocols are timed separately. Force
 inputs ignore updates that the server marks as alarm-only and updates that
 repeat the previous value. QSRV marks the value as changed on every alarm
 event, however. With a record deadband (MDEL > 0), an alarm transition can
@@ -1089,7 +1140,7 @@ byte-for-byte identical.
 - **Startup operation-log records.** ALH writes `Setup Alarm Log File : <file>`
   and `Setup Config File : <file>` at startup, without the facility and node
   prefix and with the path as given. QtALH writes only
-  `<facility>: :  Setup Config File : <absolute path>`. QtALH has no
+  `<facility>: : Setup Config File : <absolute path>`. QtALH has no
   command for changing log files while running, so it does not write
   `Setup Alarm Log File : <file>`.
 - **Global-mode alarm-log records.** With `-global`, ALH writes a startup record

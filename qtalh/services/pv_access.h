@@ -27,9 +27,11 @@ public:
   void text(const QString&, std::function<void(QString)>) override;
   void number(const QString&, std::function<void(double)>, const void* owner = nullptr) override;
   void cancelNumbers(const void*) override;
+  bool hasNumber(const QString&, const void* owner = nullptr) const override;
   void prepare(const QString&) override;
   bool canWrite(const QString&) const override;
   bool put(const QString&, double, WriteKind = WriteKind::Value) override;
+  bool updatePending(const QString&, const void* owner = nullptr) const override;
   void cancel(const QString&, const void* owner = nullptr) override;
   void clear() override;
   // One-shot string reads, as ChannelAccess::readStrings.
@@ -85,6 +87,7 @@ private:
     QString numericError;
     Event last;
     bool haveLast = false, haveObservation = false;
+    bool awaitingUpdate = true; // As in ChannelAccess.
     std::shared_ptr<Operations> ops;
     bool putBusy = false;
     Write sending{0, WriteKind::Value}; // The in-flight write while putBusy.
@@ -118,6 +121,7 @@ private:
   QHash<quint64, Read*> readsByItem;
   quint64 nextId = 0;
   qint64 nextDeadline = 0;
+  qint64 connectionQuietUntil = 0; // As in ChannelAccess.
   QTimer deadlineTimer;
   std::deque<quint64> restarting;
   bool restartScheduled = false;

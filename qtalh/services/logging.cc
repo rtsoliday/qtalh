@@ -20,6 +20,7 @@
 #include <future>
 #include <QtEndian>
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -122,6 +123,10 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
   QTemporaryFile pending{QDir::tempPath() + "/qtalh-alarm-spool.XXXXXX"};
   qint64 pendingOffset = 0, pendingEnd = 0;
   QString spoolReadError;
+  // A record could not be written, and that was reported. A full disk rejects
+  // every alarm, so further failures are not, until a record is written again.
+  bool failing = false;
+  int lost = 0; // Records rejected since the last one written.
   std::function<void(const QString&)> asyncError;
   QPointer<Logging> asyncErrorOwner;
   quint64 positionSequence = 0;
@@ -245,7 +250,9 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
     return true;
   }
 
-  void reportAsyncError() {
+  void reportAsyncError(bool always = false) {
+    if (failing && !always) return;
+    failing = true;
     const auto reason = positionError.isEmpty() ? "Log write failed: " + file.errorString() : positionError;
     if (asyncError) asyncError(reason);
     else qWarning("%s", qPrintable(reason));
@@ -290,7 +297,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
           .arg(pending.fileName()).arg(pendingOffset).arg(file.fileName(), reason);
       if (spoolReadError != positionError) {
         spoolReadError = positionError;
-        reportAsyncError();
+        reportAsyncError(true);
       }
     };
     // Only the successfully flushed FIFO length proves exhaustion. A failed
@@ -334,7 +341,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       pending.setAutoRemove(false);
       positionError = QString("Unwritten alarms retained in spool %1 at byte %2 for log %3")
           .arg(pending.fileName()).arg(pendingOffset).arg(file.fileName());
-      reportAsyncError();
+      reportAsyncError(true);
     }
   }
   bool write(const QByteArray& bytes, int maximum) {
@@ -392,6 +399,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       positionError = "Incomplete alarm log append";
       return false;
     }
+    failing = false;
     return true;
   }
   // RetryRecovery is a pre-write failure that can safely be retried; -1 waits
@@ -507,6 +515,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
     // Bind the cursor to the actual contents so stale metadata is ignored after
     // a legacy writer, truncation, or an interrupted write changes the log.
     if (!ok) return 0;
+    failing = false;
     if (savePosition()) {
       reportedPositionError.clear();
       return 1;
@@ -927,7 +936,8 @@ void Logging::operation(Node* n, const QString& s, OperationKind kind) {
     return;
   case OperationKind::Other: break;
   }
-  record(false, facilityLabel + ": " + (n ? n->name : QString()) + ":  " + s,
+  // ALH's spacing, so that searches of its logs also find these.
+  record(false, facilityLabel + ": " + (n ? n->name + ":  " : QString(": ")) + s,
          clock.wall(), code);
 }
 void Logging::record(bool alarm, const QString& rawBody, qint64 time, int code) {
@@ -961,8 +971,10 @@ void Logging::record(bool alarm, const QString& rawBody, qint64 time, int code) 
       const auto eventPath = options.alarmFile + dateSuffix(QDateTime::fromMSecsSinceEpoch(time).date());
       if (eventPath != openedAlarmPath) {
         destination = acquireAlarmFile(eventPath, false);
-        if (!destination->file.isOpen() && error)
-          error("Cannot open dated alarm log: " + destination->file.errorString());
+        const auto failure = destination->file.isOpen() ? QString()
+            : "Cannot open dated alarm log: " + destination->file.errorString();
+        if (!failure.isEmpty() && failure != datedOpenError && error) error(failure);
+        datedOpenError = failure;
       }
     }
     auto& f = alarm ? destination->file : *opmodFile;
@@ -985,10 +997,23 @@ void Logging::record(bool alarm, const QString& rawBody, qint64 time, int code) 
             [&](const auto& file) { return file.lock() == destination; });
         if (!known) pendingAlarmFiles.push_back(destination);
       }
-      if (!ok && error)
+      bool& failing = alarm ? destination->failing : opmodWriteFailed;
+      const bool reported = failing;
+      if (!ok) failing = true;
+      else if (!alarm) failing = false; // The alarm file clears its own.
+      if (!ok && !reported && error)
         error(alarm && !destination->positionError.isEmpty()
                   ? destination->positionError
                   : "Log write failed: " + f.errorString());
+      if (alarm) {
+        // A checkpoint failure is reported here too, but its record is written.
+        if (!ok && (destination->positionError.isEmpty() ||
+                    destination->positionError != destination->reportedPositionError))
+          ++destination->lost;
+        else if (const int lost = std::exchange(destination->lost, 0))
+          operation(nullptr, QString("Alarm log written again; %1 record%2 not saved")
+                                 .arg(lost).arg(lost == 1 ? " was" : "s were"));
+      }
     }
   }
   if (options.printerKey && alarm)

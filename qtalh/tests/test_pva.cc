@@ -441,6 +441,38 @@ private slots:
     QCoreApplication::processEvents();
     QCOMPARE(calls, 1);
   }
+  void missingPvsWaitForConnectionsToFinish() {
+    // The same startup rule as Channel Access; see test_ioc.cc.
+    PvAccess pv;
+    qint64 now = 1000;
+    pv.monotonicNow = [&] { return now; };
+    provider->connectOnCreate = false;
+    int missing = 0;
+    Event last;
+    pv.monitor("pva://missing", [&](Event e) { if (e.severity == 4) ++missing; });
+    pv.monitor("pva://slow", [&](Event e) { last = e; });
+    QVERIFY(pv.updatePending("pva://slow"));
+    now = 1900;
+    auto slow = provider->channel("slow"); QVERIFY(slow);
+    slow->state(pva::Channel::CONNECTED);
+    QTRY_VERIFY(pv.updatePending("pva://slow"));
+    QCoreApplication::processEvents(); // Deliver the queued connection.
+    now = 2899; QTest::qWait(1200); // Longer than the real deadline timer.
+    QCOMPARE(missing, 0);
+    now = 2900;
+    QTRY_COMPARE_WITH_TIMEOUT(missing, 1, 3000);
+    QVERIFY(!pv.updatePending("pva://missing"));
+    slow->monitor->post(1, 2);
+    QTRY_COMPARE(last.severity, 2);
+    QVERIFY(!pv.updatePending("pva://slow"));
+    slow->state(pva::Channel::DISCONNECTED);
+    QTRY_COMPARE(last.severity, 4);
+    QVERIFY(!pv.updatePending("pva://slow"));
+    slow->state(pva::Channel::CONNECTED);
+    QTRY_VERIFY(pv.updatePending("pva://slow")); // Reconnected; no alarm yet.
+    slow->monitor->fail();
+    QTRY_VERIFY(!pv.updatePending("pva://slow"));
+  }
   void changedAlarmMessageNeedsAcknowledgement() {
     PvAccess pv({true});
     Event last;

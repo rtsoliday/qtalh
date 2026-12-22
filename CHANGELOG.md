@@ -4,6 +4,49 @@
 in `qtalh/core/version.h`) and the Motif ALH release it is based on. Each
 release is tagged `v<version>`.
 
+## Unreleased
+
+Changes since 1.1.0:
+
+- A slow start no longer raises false `NOT_CONNECTED` alarms. Missing PVs are
+  reported once no other PV has connected for one second, as in ALH, instead of
+  one second after each PV was requested. This also applies to reloads,
+  File > Open, Force PV inputs, `$SEVRPV` outputs and `pva://` PVs.
+- After an IOC reboot, a Force PV that comes back released no longer logs,
+  sounds or latches the finished outage of the channels it had masked. They
+  wait for their current alarms; the alarm log still records their recovery.
+- Error messages no longer block the program. The main window can be opened,
+  and alarms acknowledged or silenced, while a message is open.
+- The compact window comes to the front with every alarm beep, as in ALH.
+- An invalid configuration or command-line option at startup is shown in a
+  window as well as on standard error, so a failed start from a desktop icon is
+  not overlooked.
+- `-p` sound files are played by a separate `qtalh --alarm-sound` process, so a
+  stuck sound server can no longer freeze the alarm handler. The bell rings while
+  the sound cannot be played. **Setup → Test Beep Sound** is back.
+- Channel Access channels are monitored for alarm changes only, as in ALH, which
+  removes most of the load on IOCs and gateways. Lists and logs show the value at
+  the last alarm change; Alarm Details reads the current value.
+- `$ALARMCOUNTFILTER` compares whole clock seconds, as in ALH. Some alarms that
+  repeat quickly were missed.
+- A Force PV whose value becomes NaN releases an `NE` mask, as in ALH.
+- The live log viewer opens large and busy logs at once, and keeps following new
+  records when the scroll range changes.
+- A full disk is reported once per outage instead of at every alarm. The operation
+  log then states how many alarm records were not saved.
+- INVALID and ERROR indicators have a dark frame, so they stand out on a white
+  window.
+- The compact window's title begins with the facility name. **File → Close** hides
+  the main window, as in ALH, instead of offering to exit.
+- QtALH no longer cancels a desktop logout, unless an editor has unsaved changes.
+- Every `medm` in a command line becomes `qtedm`, not only the first.
+- An `$ALIAS` without text is a warning, not an error.
+- Many simultaneous errors are collected in one message window without freezing
+  the program. It shows the last 100 lines.
+- Operation-log lines without a group or channel have one space after `: :`, as
+  in ALH.
+- Alarm Details shows dates and values on one line instead of cutting them off.
+
 ## 1.1.0
 
 Changes since 1.0.0:

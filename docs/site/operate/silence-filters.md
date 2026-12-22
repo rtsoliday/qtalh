@@ -23,7 +23,9 @@ The footer's **ALH Beep Severity** indication has an amber background whenever t
 facility threshold differs from MINOR. Audible alarms repeat once every two seconds;
 a custom sound that is still playing is allowed to finish before another playback.
 
-With no sound file, QtALH uses the system beep. `-p /path/to/alarm.ogg` selects a local audio file. Decoding depends on the installed Qt media backend. If no sound is heard, check silence state, outstanding acknowledgements, thresholds, file path, backend, and output device.
+Choose **Setup → Test Beep Sound** to hear the sound once, whatever the silence settings.
+
+With no sound file, QtALH uses the system beep. It also does so while a sound file cannot be played. `-p /path/to/alarm.ogg` selects a local audio file. Decoding depends on the installed Qt media backend. If no sound is heard, check silence state, outstanding acknowledgements, thresholds, file path, backend, and output device.
 
 ## Filter the displayed channels
 

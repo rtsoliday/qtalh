@@ -24,6 +24,12 @@ bool PvRouter::canWrite(const QString& n) const {
   return isPvaName(n) ? pva.canWrite(n) : ca.canWrite(n);
 }
 bool PvRouter::put(const QString& n, double v, WriteKind kind) { return route(n).put(n, v, kind); }
+bool PvRouter::updatePending(const QString& n, const void* owner) const {
+  return isPvaName(n) ? pva.updatePending(n, owner) : ca.updatePending(n, owner);
+}
+bool PvRouter::hasNumber(const QString& n, const void* owner) const {
+  return isPvaName(n) ? pva.hasNumber(n, owner) : ca.hasNumber(n, owner);
+}
 void PvRouter::cancel(const QString& n, const void* owner) { route(n).cancel(n, owner); }
 void PvRouter::clear() {
   ca.clear();

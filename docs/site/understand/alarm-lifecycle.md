@@ -35,4 +35,4 @@ These controls do not disable configured shell commands. Commands can run for co
 
 Groups aggregate eligible descendant channel severity, acknowledgement, and mask counts. Cancel and Disable exclude channels from active summaries; NoAck removes their acknowledgement requirements. A parent's alarm can remain elevated because a different descendant still has an alarm or outstanding acknowledgement.
 
-Before the first usable event, an unconnected channel uses ERROR as a placeholder. Connection and access changes can also produce ERROR. Value-only updates refresh the displayed value without creating another alarm record.
+Before the first usable event, an unconnected channel uses ERROR as a placeholder. Connection and access changes can also produce ERROR. A value that changes without an alarm change creates no alarm record. Over Channel Access it is not even sent, so lists show the value at the last alarm change; **View → Alarm Details…** reads the current one. `pva://` channels receive every value change.

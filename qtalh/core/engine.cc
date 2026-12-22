@@ -207,8 +207,9 @@ bool Engine::startForce(Node* n) {
   if (source != "CALC") {
     if (fresh)
       pv->number(source, [this, n, weak](double v) {
-        if (weak.expired()) return;
-        forceValue(n, v);
+        const auto current = weak.lock();
+        if (!current) return;
+        forceValue(n, v, !std::isnan(v) || pv->hasNumber(current->source, &current->generation[0]));
       }, &runtime->generation[0]);
     return fresh;
   }
@@ -255,8 +256,9 @@ bool Engine::startForce(Node* n) {
       auto current = weak.lock();
       if (!current || current->generation[i] != generation) return;
       // An outage invalidates replay without overwriting calculation variables.
-      // Recovery must process even the same value that preceded the outage.
-      if (!std::isfinite(v)) {
+      // Recovery must process even the same value that preceded the outage. A
+      // PV whose own value is NaN is not an outage; ALH calculates with it.
+      if (std::isnan(v) && !pv->hasNumber(current->inputs[i], &current->generation[i])) {
         current->available[i] = false;
         current->resultValid = false;
         return;
@@ -277,10 +279,10 @@ void Engine::evaluateForce(Node* n) {
   if (!runtime) return;
   runtime->resultValid = false;
   if (runtime->compiled.isEmpty()) return;
-  // Availability tracks finite external samples/constants, not the mutable
-  // CALC workspace. An expression may store NaN/Inf in a temporary variable
-  // and repair it on the next evaluation; rejecting that workspace here would
-  // leave a force mask stuck. forceValue still rejects nonfinite final results.
+  // Availability tracks external samples/constants, not the mutable CALC
+  // workspace. An expression may store NaN/Inf in a temporary variable and
+  // repair it on the next evaluation; rejecting that workspace here would
+  // leave a force mask stuck.
   for (int i = 0; i < ForceCalcInputs; ++i)
     if (!runtime->available[i]) return;
   // Possible inherited ALH bug, deferred: calcPerform reads VAL from this
@@ -288,8 +290,11 @@ void Engine::evaluateForce(Node* n) {
   // Revisit preserving the previous successful result and its initialization
   // semantics separately; retain legacy behavior for now.
   double result = 0;
-  if (!calcPerform(runtime->values.data(), &result, runtime->compiled.constData()))
-    forceValue(n, result);
+  const long status = calcPerform(runtime->values.data(), &result, runtime->compiled.constData());
+  // calcPerform also reports failure for a NaN or infinite result. ALH applies
+  // that result: it never forces, but it does release an NE force.
+  if (!status || !std::isfinite(result))
+    forceValue(n, result, true);
 }
 void Engine::reapplyForce(Node* n) {
   const auto runtime = forces.value(n);
@@ -301,7 +306,7 @@ void Engine::reapplyForce(Node* n) {
   }
   const double value = runtime ? runtime->result : states[n].forceCurrent;
   states[n].forceCurrent = -999;
-  forceValue(n, value);
+  forceValue(n, value, runtime != nullptr);
 }
 void Engine::stop() {
   heartbeatDue = 0;
@@ -459,9 +464,14 @@ void Engine::process(Node* n, Event e, qint64 time, int monitorSeverity) {
   // Only the initial ERROR/NO_ALARM baseline is a startup connection. A
   // disabled channel, or one explicitly added after Cancel, starts at zero.
   const bool initialConnection = !before.initialized && before.status == 0 && before.severity == 4;
-  if (!s.mask[Log] && !initialConnection && (alarmChanged || acknowledgementChanged))
-    if (alarmLog)
-      alarmLog(n, s, time);
+  const bool logged = !s.mask[Log] && !initialConnection &&
+      (alarmChanged || acknowledgementChanged || (before.errorLogged && s.severity < ErrorSeverity));
+  if (s.severity < ErrorSeverity)
+    s.errorLogged = false;
+  else if (alarmChanged)
+    s.errorLogged = logged;
+  if (logged && alarmLog)
+    alarmLog(n, s, time);
   if (transition && !s.mask[Disable]) {
     addHistory(n, time);
     // ALH dispatches startup channel commands from its initial ERROR severity.
@@ -553,7 +563,9 @@ void Engine::event(Node* n, Event e) {
       State before = s;
       s.value = e.value;
       s.observedSeverity = e.severity;
-      s.awaitingObservation = false;
+      s.awaitingObservation = s.errorLogged = false;
+      if (before.errorLogged && !s.mask[Log] && alarmLog)
+        alarmLog(n, s, time);
       publish(n, before, ObservationCause::Processed);
       if (changed) changed();
     }
@@ -585,14 +597,20 @@ void Engine::event(Node* n, Event e) {
     }
   }
   if (s.filterCount > 0 && ((previous.severity == 0) != (e.severity == 0))) {
+    // ALH times edges with time(), so "within N seconds" compares whole
+    // wall-clock seconds: edges almost N+1 seconds apart can still count. Keep
+    // each edge as the monotonic time at which its second began. Differences
+    // are then whole seconds, unless the clock was set; half a second of
+    // tolerance absorbs that and the delay between reading the two clocks.
+    const qint64 second = elapsed - ((time % 1000) + 1000) % 1000;
     // Zero is a valid timestamp. Fill the ring before comparing its oldest edge.
     if (s.edges.size() < 2 * s.filterCount) {
-      s.edges.append(elapsed);
-    } else if (elapsed - s.edges[s.edgeIndex] <= 1000LL * s.filterSeconds) {
+      s.edges.append(second);
+    } else if (second - s.edges[s.edgeIndex] <= 1000LL * s.filterSeconds + 500) {
       reset();
       process(n, e, time);
     } else {
-      s.edges[s.edgeIndex] = elapsed;
+      s.edges[s.edgeIndex] = second;
       s.edgeIndex = (s.edgeIndex + 1) % s.edges.size();
     }
   }
@@ -740,6 +758,7 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
     }
     State old = s;
     Mask mask = requested;
+    bool awaitingEvent = false;
     // A newer eligible mask request supersedes the PV's older automatic write,
     // including requests through another row, no-ops and failed manual writes.
     // Manual failures retain explicit-retry behavior; they never resurrect an
@@ -773,15 +792,46 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
         s.status = 0;
         s.unack = 0;
         s.iocUnack = 0;
-        s.communicationUnack = false;
+        s.communicationUnack = s.errorLogged = false;
       }
     }
     if (!mask[Cancel] && old.mask[Cancel])
       monitor(c);
+    // An ERROR hidden by the old mask can describe an outage that is already
+    // over: after an IOC reboot, a Force PV may release its mask before the
+    // other reconnected PVs have sent their current alarms. Leave the result to
+    // that event instead of logging, sounding and latching the old ERROR. ALH
+    // avoids this by restoring the pre-outage alarm on reconnection. The same
+    // applies to the placeholder ERROR of a PV that has sent nothing since
+    // startup. A PV that is still disconnected has no event pending and has
+    // reported its outage, so its ERROR is shown.
+    // The current alarm may also have arrived already, as NO_ALARM, while the
+    // filter holds the ERROR for its clearing delay. Then the outage is over.
+    const bool recovered = !old.mask[Cancel] && s.observedSeverity < ErrorSeverity;
+    if ((old.mask[Cancel] || old.mask[Disable] || (old.mask[Ack] && !mask[Ack])) &&
+        !mask[Cancel] && !mask[Disable] && s.severity == ErrorSeverity && pv &&
+        (!s.initialized || recovered || pv->updatePending(c->name, c))) {
+      awaitingEvent = true;
+      s.communicationUnack = false;
+      if (old.mask[Disable] && recovered) {
+        s.severity = s.status = 0;
+        s.filterUntil = s.filterStarted = 0;
+        if (s.errorLogged && !s.mask[Log] && alarmLog)
+          alarmLog(c, s, now());
+        s.errorLogged = false;
+      } else if (old.mask[Cancel] || old.mask[Disable]) {
+        // The next event also supplies the IOC's ACKS. Never acknowledge the
+        // record below with the value from before the outage.
+        s.severity = s.status = s.iocUnack = 0;
+        s.awaitingObservation = true;
+      }
+      s.unack = s.iocUnack;
+    }
     if (!options.global) {
       if (mask[Ack] || mask[Disable])
         s.unack = 0;
-      else if (!mask[Cancel] && (old.mask[Ack] || old.mask[Disable] || old.mask[Cancel]))
+      else if (!mask[Cancel] && !awaitingEvent &&
+               (old.mask[Ack] || old.mask[Disable] || old.mask[Cancel]))
         s.unack = s.severity;
     }
     const bool restoredAlarm = (old.mask[Disable] || old.mask[Cancel]) &&
@@ -790,8 +840,11 @@ bool Engine::applyMask(Node* n, Mask requested, bool automatic, Node* forceSourc
       // ALH processes a cached alarm again on Enable/Add. Record that exposure
       // without treating it as a fresh IOC observation or propagating twice.
       const auto time = now();
-      if (!s.mask[Log] && alarmLog)
-        alarmLog(c, s, time);
+      if (!s.mask[Log]) {
+        s.errorLogged = s.severity == ErrorSeverity;
+        if (alarmLog)
+          alarmLog(c, s, time);
+      }
       addHistory(c, time);
       severityCommands(c, 0, s.severity);
     }
@@ -959,15 +1012,18 @@ void Engine::noAck(Node* n, bool enabled) {
   logOperation(n, enabled ? "Set NoAck and start NoAck one hour timer"
                           : "Reset Ack mask and cancel NoAck one hour timer");
 }
-void Engine::forceValue(Node* n, double value) {
+void Engine::forceValue(Node* n, double value, bool received) {
+  received |= std::isfinite(value);
   // Keep a valid result for settings-only edits without re-running a stateful
   // CALC. Outages invalidate replay, but retain forceCurrent for NE edge history.
   if (auto runtime = forces.value(n)) {
-    runtime->resultValid = std::isfinite(value);
-    if (runtime->resultValid) runtime->result = value;
+    runtime->resultValid = received;
+    if (received) runtime->result = value;
   }
   // A disconnect is not a force value; retain the last valid value for NE reset.
-  if (!std::isfinite(value))
+  // A NaN or infinity received from the PV is one: as in ALH it differs from
+  // the force value, so it releases an NE force instead of leaving it applied.
+  if (!received)
     return;
   auto& forceState = states[n];
   double previous = forceState.forceCurrent;

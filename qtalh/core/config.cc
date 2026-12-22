@@ -500,6 +500,12 @@ public:
             }
           if (appended)
             continue;
+        } else if (value.isEmpty() && name == "ALIAS") {
+          // Generated files contain these. ALH then shows the node's name.
+          doc.warnings << (file.isEmpty() ? QString() : file + ": ") +
+              QString("Line %1: $ALIAS has no text; the name %2 is shown").arg(i + 1).arg(current->name);
+          pending << raw;
+          continue;
         } else if (value.isEmpty() && name != "ALARMCOUNTFILTER")
           fail("Missing directive value");
         const auto args = words(value);

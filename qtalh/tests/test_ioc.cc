@@ -39,12 +39,12 @@ struct ChannelAccessTestAccess {
       }
     return false;
   }
-  static bool disconnect(ChannelAccess& ca, const QString& name) {
+  static bool disconnect(ChannelAccess& ca, const QString& name, bool reconnect = false) {
     for (auto c : ca.channelsByName.value(name))
       if (c->alarm && !c->cancelled) {
         connection_handler_args args{};
         args.chid = c->id;
-        args.op = CA_OP_CONN_DOWN;
+        args.op = reconnect ? CA_OP_CONN_UP : CA_OP_CONN_DOWN;
         ChannelAccess::connection(args);
         ca.dispatch();
         return true;
@@ -388,17 +388,32 @@ private slots:
     QTRY_COMPARE(e.state(n).severity, 0);
     QTRY_COMPARE(e.state(n).unack, 0);
     QTRY_VERIFY(!e.state(n).mask[AckT]);
-    records = 0;
+    // As in ALH, the IOC sends alarm changes only. The displayed value is the
+    // one at the last of them.
+    int updates = 0; double current = -1;
+    e.changed = [&] { ++updates; };
+    ChannelAccess observer;
+    observer.number(n->name, [&](double v) { current = v; });
+    QTRY_COMPARE(current, 0.0);
+    QTest::qWait(200); // Confirmations of the writes above.
+    updates = records = 0;
     for (int value = 1; value <= 3; ++value) {
       QVERIFY(ca.put(n->name, value));
-      QTRY_COMPARE(e.state(n).value.toDouble(), double(value));
-      QCOMPARE(records, 0);
+      QTRY_COMPARE(current, double(value));
     }
+    QTest::qWait(200);
+    QCOMPARE(updates, 0); QCOMPARE(records, 0);
+    QCOMPARE(e.state(n).value.toDouble(), 0.0);
+    QHash<QString, QString> read; // The Alarm Details window reads it instead.
+    ca.readStrings({n->name}, [&](QHash<QString, QString> values) { read = values; });
+    QTRY_COMPARE(read.value(n->name).toDouble(), 3.0);
     QVERIFY(ca.put(n->name, 6));
     QTRY_COMPARE(e.state(n).severity, 1);
     QCOMPARE(records, 1);
+    QCOMPARE(e.state(n).value.toDouble(), 6.0);
     QVERIFY(ca.put(n->name, 7));
-    QTRY_COMPARE(e.state(n).value.toDouble(), 7.0);
+    QTRY_COMPARE(current, 7.0);
+    QTest::qWait(100);
     QCOMPARE(records, 1);
     e.acknowledge(n);
     QTRY_COMPARE(e.state(n).unack, 0);
@@ -1391,6 +1406,66 @@ private slots:
     ++elapsed; ca.poll(); QCOMPARE(unavailable, 1);
     ca.poll(); QCOMPARE(unavailable, 1);
   }
+  void missingPvsWaitForConnectionsToFinish() {
+    // As ALH at startup: a PV is missing only when no other PV has connected
+    // for a second. Large configurations can take many seconds to connect.
+    ChannelAccess ca;
+    qint64 elapsed = 1000;
+    ca.monotonicNow = [&] { return elapsed; };
+    int missing = 0, unavailable = 0, present = 0;
+    QStringList diagnostics;
+    ca.error = [&](const QString& message) { diagnostics << message; };
+    ca.monitor(prefix + "missing_slow", [&](Event e) { if (e.severity == 4) ++missing; });
+    ca.number(prefix + "missing_slow_input", [&](double v) { if (!std::isfinite(v)) ++unavailable; });
+    QVERIFY(ca.updatePending(prefix + "missing_slow"));
+    ca.put(prefix + "missing_slow", 1, WriteKind::Severity);
+    elapsed = 1900; // This PV connects just before the others' first deadline.
+    ca.monitor(prefix + "alarm", [&](Event) { ++present; });
+    QTRY_VERIFY(present > 0);
+    QVERIFY(!ca.updatePending(prefix + "alarm"));
+    elapsed = 2899; ca.poll();
+    QCOMPARE(missing, 0); QCOMPARE(unavailable, 0); QCOMPARE(diagnostics, QStringList());
+    elapsed = 2900; ca.poll();
+    QCOMPARE(missing, 1); QCOMPARE(unavailable, 1);
+    QVERIFY(!ca.updatePending(prefix + "missing_slow"));
+    QCOMPARE(diagnostics.size(), 2); // The input and the unavailable output.
+    // A PV that keeps reconnecting must not postpone later reports forever.
+    elapsed = 10000;
+    ca.monitor(prefix + "missing_later", [&](Event e) { if (e.severity == 4) ++missing; });
+    elapsed = 10900;
+    QVERIFY(ChannelAccessTestAccess::disconnect(ca, prefix + "alarm"));
+    QVERIFY(ChannelAccessTestAccess::disconnect(ca, prefix + "alarm", true));
+    elapsed = 11000; ca.poll();
+    QCOMPARE(missing, 2);
+  }
+  void forceReleasedBeforeReconnectedAlarm() {
+    // The Force PV of a rebooted IOC can arrive before its channels' alarms.
+    const auto name = prefix + "alarm";
+    ChannelAccess ca;
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root " + name + "\n");
+    Engine e(d, {}, &ca); auto n = d.channels()[0];
+    e.start();
+    QTRY_VERIFY(e.state(n).initialized && !ca.updatePending(name, n));
+    QVector<int> logged;
+    e.alarmLog = [&](Node*, const State& s, qint64) { logged << s.severity; };
+    e.setMask(n, Mask::parse("D"), true);
+    QVERIFY(ChannelAccessTestAccess::disconnect(ca, name));
+    QCOMPARE(e.state(n).severity, 4);
+    QVERIFY(ChannelAccessTestAccess::disconnect(ca, name, true));
+    QVERIFY(ca.updatePending(name, n));
+    logged.clear();
+    e.resetMask(n, true);
+    QCOMPARE(logged, QVector<int>()); QCOMPARE(e.state(n).unack, 0); QVERIFY(!e.audible());
+    QVERIFY(ca.put(name, 12));
+    QTRY_COMPARE(e.state(n).unack, 2);
+    QCOMPARE(logged, QVector<int>({2}));
+    QVERIFY(!ca.updatePending(name, n));
+    // A failed monitor is a current error, not an update on its way.
+    QVERIFY(ChannelAccessTestAccess::failAlarm(ca, name, ECA_GETFAIL));
+    QVERIFY(!ca.updatePending(name, n));
+    QVERIFY(ca.put(name, 0));
+    QTRY_COMPARE(e.state(n).severity, 0);
+  }
   void deadlineCallbacksMayChangeChannels_data() {
     QTest::addColumn<QString>("mode");
     QTest::addColumn<int>("alarms");
@@ -1486,14 +1561,16 @@ private slots:
     driver.prepare(prefix + "readPermit");
     driver.prepare(input); driver.prepare(input + ".HIGH"); driver.prepare(input + ".PROC");
     Event observed; observed.severity = -1;
+    double value = -1; // Alarm monitors do not report value-only changes.
     driver.monitor(input, [&](Event event) { observed = event; });
+    driver.number(input, [&](double v) { value = v; });
     QTRY_VERIFY(driver.put(prefix + "readPermit", 1));
     QTRY_VERIFY(driver.canWrite(input + ".PROC") && driver.canWrite(input + ".HIGH"));
     QTRY_COMPARE(observed.severity, 0);
     // Process first so the IOC's value-monitor baseline is initialized. Merely
     // loading VAL=5 can leave its previous posted value at zero until processing.
-    QTRY_VERIFY(driver.put(input, 4)); QTRY_COMPARE(observed.value.toDouble(), 4.0);
-    QVERIFY(driver.put(input, 5)); QTRY_COMPARE(observed.value.toDouble(), 5.0);
+    QTRY_VERIFY(driver.put(input, 4)); QTRY_COMPARE(value, 4.0);
+    QVERIFY(driver.put(input, 5)); QTRY_COMPARE(value, 5.0);
     auto d = parseConfig("GROUP NULL root\nCHANNEL root " + prefix + "alarm\n"
         "$FORCEPV CALC D 1 0\n$FORCEPV_CALC A:=A+1;B:=B+1;B%2\n$FORCEPV_CALC_A " + input + "\n");
     ChannelAccess ca; Engine e(d, {}, &ca); auto n = d.channels()[0];

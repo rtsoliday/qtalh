@@ -339,11 +339,14 @@ the README and compatibility inventory remain historical platform evidence.
 
 [alarm.ogg](alarm.ogg) is a generated 0.2-second, 880 Hz sine wave encoded as
 Ogg Vorbis. The UI test decodes and plays it twice through the alarm timer
-callback with output muted, on both Qt 5 and Qt 6, and checks that a timer tick
+callback with output muted, and checks that a timer tick
 does not restart active playback. It does not require a system sound theme, and does not verify
-speaker output. On macOS the offscreen suite runs playback and missing-file
-fallback cases in Cocoa child processes, which supply the event loop needed by
-native media backends to report both playback completion and errors.
+speaker output. Playback runs in a child process, as in the program: the test
+program starts itself with `--alarm-sound`, and `QTALH_TEST_MUTE_SOUND` mutes it.
+With Qt 5 on Linux the child uses GStreamer's `fakesink sync=true`; without `sync`
+a clip would end at once. Further cases cover a missing file and a player that hangs
+at the start or while playing. The child process has been tested on Linux with
+Qt 5 only, not yet on macOS, on Windows or with Qt 6.
 
 On 2026-10-26, Linux Qt 5.15.9/GStreamer playback was also recorded from the
 desktop's PulseAudio output monitor at 48 kHz stereo, using

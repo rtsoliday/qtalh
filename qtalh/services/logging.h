@@ -83,6 +83,9 @@ private:
   void tick(bool receiveBroadcast = true);
   void reportOpenError(bool alarm, const QString&);
   QString alarmOpenError, opmodOpenError;
+  // A full disk rejects every record: report it once, until a write succeeds.
+  bool opmodWriteFailed = false;
+  QString datedOpenError;
   void reportLockError(const QString&);
   QString lockError;
   bool ensureBroadcastLock();

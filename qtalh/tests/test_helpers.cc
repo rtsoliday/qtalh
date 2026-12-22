@@ -689,7 +689,7 @@ private slots:
       const auto lines = file.readAll().split('\n');
       QVERIFY(lines[lines.size() - 4].contains(label + ": pv:  Change Mask -D---"));
       QVERIFY(lines[lines.size() - 3].contains(label + ": internal:  Group acknowledgement"));
-      QVERIFY(lines[lines.size() - 2].contains(label + ": :  Silence Current set to TRUE"));
+      QVERIFY(lines[lines.size() - 2].contains(label + ": : Silence Current set to TRUE"));
 #ifndef Q_OS_WIN
       const auto channel = receiveQueue(queue.id), group = receiveQueue(queue.id);
       QVERIFY(channel.startsWith("2 7 internal  "));
@@ -856,7 +856,7 @@ private slots:
     }
     QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
     QCOMPARE(elements, QStringList({"log", "entry", "date", "time"}));
-    QVERIFY(decoded.endsWith(facility + ": :  " + action + '\n'));
+    QVERIFY(decoded.endsWith(facility + ": : " + action + '\n'));
 
     QFile alarm(o.alarmFile); QVERIFY(alarm.open(QIODevice::ReadOnly));
     xml.clear(); xml.addData("<log>" + alarm.readAll() + "</log>");
@@ -1691,10 +1691,9 @@ private slots:
       log.alarm(n, s, noon + i);
     }
     QCoreApplication::processEvents();
-    // Unlike open and checkpoint failures, which are reported once per outage,
-    // a failed alarm write reports each record that it lost.
+    // Reported once per outage, as open and checkpoint failures are.
     const QString full = "Cannot append alarm log: " + QString(std::strerror(ENOSPC));
-    QCOMPARE(errors, QStringList({full, full, full}));
+    QCOMPARE(errors, QStringList(full));
     // Free the space without reopening: point the writer's descriptor (the
     // only one naming /dev/full) at a regular file; dup2 keeps its number.
     QList<int> writers;
@@ -1716,7 +1715,15 @@ private slots:
     s.value = "recovered";
     log.alarm(n, s, noon + 10);
     QCoreApplication::processEvents();
-    QCOMPARE(errors.size(), 3); // Recovery needs no reopen and reports nothing.
+    QCOMPARE(errors.size(), 1); // Recovery needs no reopen and reports nothing.
+    QFile operations(log.opmodPath()); QVERIFY(operations.open(QIODevice::ReadOnly));
+    QVERIFY(operations.readAll().contains("root: : Alarm log written again; 3 records were not saved\n"));
+    // A second outage is reported again.
+    const int fullAgain = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+    QVERIFY(::dup2(fullAgain, writers[0]) == writers[0]);
+    ::close(fullAgain);
+    log.alarm(n, s, noon + 11); log.alarm(n, s, noon + 12);
+    QCOMPARE(errors, QStringList({full, full}));
     QFile file(freed); QVERIFY(file.open(QIODevice::ReadOnly));
     const auto text = file.readAll();
     QCOMPARE(text.count('\n'), 1); // Lost records are not replayed.
@@ -1724,6 +1731,20 @@ private slots:
 #endif
   }
 #endif
+  void operationLogNoSpace() {
+#ifndef Q_OS_LINUX
+    QSKIP("Uses Linux /dev/full");
+#else
+    QTemporaryDir dir; Options o; o.alarmFile = dir.filePath("alarm"); o.opmodFile = dir.filePath("operations");
+    QVERIFY(QFile::link("/dev/full", o.opmodFile));
+    Logging log(o, "root"); QStringList errors;
+    log.error = [&](const QString& text) { errors << text; };
+    for (int i = 0; i < 5; ++i) log.operation(nullptr, "change " + QString::number(i));
+    QCoreApplication::processEvents();
+    QCOMPARE(errors.size(), 1); // Once, not for every record.
+    QVERIFY2(errors[0].startsWith("Log write failed: "), qPrintable(errors[0]));
+#endif
+  }
   void pendingStartupBroadcast_data() {
     QTest::addColumn<int>("mode");
     QTest::newRow("message") << 0; QTest::newRow("reload") << 1; QTest::newRow("stop-logging") << 2;

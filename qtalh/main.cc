@@ -1,6 +1,7 @@
 #include "core/diagnostics.h"
 #include "core/phoebus.h"
 #include "core/version.h"
+#include "services/alarm_sound.h"
 #include "services/options.h"
 #include "services/process_limits.h"
 #include "ui/window.h"
@@ -12,14 +13,57 @@
 #include <QTextStream>
 #include <epicsVersion.h>
 #include <clocale>
+namespace {
+// Conversion, validation and information commands never open a display.
+bool commandLineOnly(const QStringList& args) {
+  for (const char* option : {"--validate", "--to-phoebus", "--from-phoebus", "--help", "-help", "-h",
+                             "--version", "-version", "-v"})
+    if (args.contains(QLatin1String(option)))
+      return true;
+  return false;
+}
+// Qt aborts if it cannot open a display, so check before creating one only to
+// show an error.
+bool displayAvailable() {
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+  return !qEnvironmentVariableIsEmpty("DISPLAY") || !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY");
+#else
+  return true;
+#endif
+}
+// A desktop launcher discards stderr, and a missing alarm handler is easily
+// overlooked. ALH reports the same mistakes in a window. Requires QApplication.
+void showStartupFailure(const char* reason, bool editor, const QString& config = {}) {
+  // Nobody can see or close a window on Qt's displayless platforms.
+  const auto platform = QGuiApplication::platformName();
+  if (platform != "offscreen" && platform != "minimal")
+    alh::showStartupError(QString::fromUtf8(reason) +
+                              (config.isEmpty() ? QString() : "\n\nConfiguration file: " + config),
+                          editor);
+}
+} // namespace
 int main(int argc, char** argv) {
+  // QtALH's own helper process for -p; see AlarmSound.
+  if (alh::isAlarmSoundPlayer(argc, argv)) return alh::alarmSoundPlayer(argc, argv);
   // Before any thread starts: large configurations can exceed a 1024-file limit.
   alh::raiseOpenFileLimit();
   try {
     QStringList args;
     for (int i = 0; i < argc; ++i)
       args << QString::fromLocal8Bit(argv[i]);
-    auto options = alh::parseOptions(args);
+    alh::Options options;
+    try {
+      options = alh::parseOptions(args);
+    } catch (const std::exception& e) {
+      if (commandLineOnly(args) || !displayAvailable()) throw;
+      QTextStream(stderr) << "qtalh: " << e.what() << '\n';
+      QByteArray program = args.front().toLocal8Bit();
+      char* qtArgv[] = {program.data(), nullptr};
+      int qtArgc = 1;
+      QApplication app(qtArgc, qtArgv);
+      showStartupFailure(e.what(), args.contains("-c"));
+      return 1;
+    }
     alh::debugLog(options.debug, "startup", QString("mode=%1 config=%2 global=%3 passive=%4")
         .arg(options.editor ? "editor" : "runtime", options.config)
         .arg(options.engine.global).arg(options.engine.passive));
@@ -76,39 +120,46 @@ int main(int argc, char** argv) {
     std::setlocale(LC_NUMERIC, "C");
     QApplication::setApplicationName("qtalh");
     QApplication::setOrganizationName("EPICS");
-    alh::initializeAppearance(options.style);
-    const bool modern = options.style.isEmpty() || options.style.compare("modern", Qt::CaseInsensitive) == 0;
-    alh::debugLog(options.debug, "appearance", alh::legacyAppearance() ? "style=motif" :
-                  modern ? "style=modern" : "style=" + QApplication::style()->objectName());
-    alh::Document doc;
-    if (options.editor && options.config.isEmpty())
-      doc = alh::parseConfig("GROUP NULL NewGroup\n");
-    else {
-      if (!QFileInfo::exists(options.config)) {
-        // ALH opens a file selection box here. Name the missing path (a relative
-        // name resolves against -f or ALARMHANDLER) and preselect a file whose
-        // name differs only in case, such as Booster.alhconfig.
-        const QFileInfo missing(options.config);
-        QTextStream(stderr) << "qtalh: Configuration not found: " << missing.absoluteFilePath() << '\n';
-        QString initial = missing.dir().exists() ? missing.absolutePath() : options.configDir;
-        for (const auto& name : missing.dir().entryList(QDir::Files))
-          if (name.compare(missing.fileName(), Qt::CaseInsensitive) == 0)
-            initial = missing.dir().filePath(name);
-        options.config =
-            alh::chooseFile(nullptr, "Alarm Configuration File (not found: " + missing.fileName() + ")",
-                            initial, "Alarm configurations (*.alhConfig)");
-        if (options.config.isEmpty())
-          return 0;
+    alh::Window* window = nullptr;
+    try {
+      alh::initializeAppearance(options.style);
+      const bool modern = options.style.isEmpty() || options.style.compare("modern", Qt::CaseInsensitive) == 0;
+      alh::debugLog(options.debug, "appearance", alh::legacyAppearance() ? "style=motif" :
+                    modern ? "style=modern" : "style=" + QApplication::style()->objectName());
+      alh::Document doc;
+      if (options.editor && options.config.isEmpty())
+        doc = alh::parseConfig("GROUP NULL NewGroup\n");
+      else {
+        if (!QFileInfo::exists(options.config)) {
+          // ALH opens a file selection box here. Name the missing path (a relative
+          // name resolves against -f or ALARMHANDLER) and preselect a file whose
+          // name differs only in case, such as Booster.alhconfig.
+          const QFileInfo missing(options.config);
+          QTextStream(stderr) << "qtalh: Configuration not found: " << missing.absoluteFilePath() << '\n';
+          QString initial = missing.dir().exists() ? missing.absolutePath() : options.configDir;
+          for (const auto& name : missing.dir().entryList(QDir::Files))
+            if (name.compare(missing.fileName(), Qt::CaseInsensitive) == 0)
+              initial = missing.dir().filePath(name);
+          options.config =
+              alh::chooseFile(nullptr, "Alarm Configuration File (not found: " + missing.fileName() + ")",
+                              initial, "Alarm configurations (*.alhConfig)");
+          if (options.config.isEmpty())
+            return 0;
+        }
+        doc = alh::loadConfig(options.config, options.configDir);
+        // The editor saves and reloads the text on every edit; refuse a file
+        // that would not reload with the same hierarchy.
+        if (options.editor)
+          alh::writeCheckedConfig(doc);
       }
-      doc = alh::loadConfig(options.config, options.configDir);
-      // The editor saves and reloads the text on every edit; refuse a file
-      // that would not reload with the same hierarchy.
-      if (options.editor)
-        alh::writeCheckedConfig(doc);
+      window = new alh::Window(std::move(doc), options);
+      if (!options.editor && options.broadcast) alh::handleInterrupt(window);
+      window->showInitial();
+    } catch (const std::exception& e) {
+      QTextStream(stderr) << "qtalh: " << e.what() << '\n';
+      showStartupFailure(e.what(), options.editor, options.config);
+      return 1;
     }
-    auto window = new alh::Window(std::move(doc), options);
-    if (!options.editor && options.broadcast) alh::handleInterrupt(window);
-    window->showInitial();
     return app.exec();
   } catch (const std::exception& e) {
     QTextStream(stderr) << "qtalh: " << e.what() << '\n';

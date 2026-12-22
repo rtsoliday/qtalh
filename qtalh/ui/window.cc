@@ -1,8 +1,4 @@
 #include "core/diagnostics.h"
-#include <QtGlobal>
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-#include <QAudioOutput>
-#endif
 // Qt Widgets port of ALH awAlh/awAct/axRunW/axSubW and dialog workflows.
 // Author credits are recorded in ../../AUTHORS.md; see ../../LICENSE for the license.
 #include "alarm_view.h"
@@ -36,26 +32,38 @@ void writeInterruptPipe(int) {
   errno = saved;
 }
 #endif
-bool soundPlaying(const QMediaPlayer* player) {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-  return player->playbackState() == QMediaPlayer::PlayingState;
-#else
-  return player->state() == QMediaPlayer::PlayingState;
-#endif
-}
 // Used by both command execution and its tooltip preview.
 QString launchCommand(QString command) {
   if (command.startsWith("MASTER_ONLY")) command = command.mid(11).trimmed();
-  // Prefer the Qt display manager while preserving arguments, quoting, and redirects.
-  static const QRegularExpression executable(R"(^\s*("[^"]+"|'[^']+'|[^\s;&|<>]+))");
-  const auto match = executable.match(command);
-  QString program = match.captured(1);
-  if (program.startsWith('"') || program.startsWith('\''))
-    program = program.mid(1, program.size() - 2);
-  program.replace('\\', '/');
-  const auto basename = program.section('/', -1);
-  if (basename == "medm" || basename == "medm.exe")
-    command.replace(match.capturedStart(1), match.capturedLength(1), "qtedm");
+  // Prefer the Qt display manager while preserving arguments, quoting, and
+  // redirects. A command line can start several displays, as in "medm a; medm b":
+  // check the first word after each unquoted separator.
+  static const QRegularExpression executable(R"(\s*("[^"]+"|'[^']+'|[^\s;&|<>]+))");
+  static const QString separators(";&|\n");
+  for (int i = 0; i < command.size();) {
+    const auto match = executable.match(command, i, QRegularExpression::NormalMatch,
+                                        QRegularExpression::AnchoredMatchOption);
+    if (match.hasMatch()) {
+      QString program = match.captured(1);
+      if (program.startsWith('"') || program.startsWith('\''))
+        program = program.mid(1, program.size() - 2);
+      program.replace('\\', '/');
+      const auto basename = program.section('/', -1);
+      if (basename == "medm" || basename == "medm.exe") {
+        command.replace(match.capturedStart(1), match.capturedLength(1), "qtedm");
+        i = match.capturedStart(1);
+      }
+    }
+    QChar quote;
+    for (; i < command.size() && (!quote.isNull() || !separators.contains(command[i])); ++i) {
+#ifndef Q_OS_WIN
+      if (command[i] == '\\' && quote != '\'') { ++i; continue; }
+#endif
+      if (quote.isNull() ? command[i] == '"' || command[i] == '\'' : command[i] == quote)
+        quote = quote.isNull() ? command[i] : QChar();
+    }
+    ++i; // Past the separator.
+  }
   return command;
 }
 QStringList relatedEntries(const QString& command) {
@@ -591,6 +599,19 @@ Window::Window(Document d, Options o, bool connections)
   setAttribute(Qt::WA_DeleteOnClose);
   setWindowIcon(QIcon(":/qtalh/alh.xbm"));
   connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { delete this; });
+#ifndef QT_NO_SESSIONMANAGER
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+  // At logout Qt 5 closes every window, and cancels the logout if one refuses.
+  // The compact window always asks first, and closing it would end monitoring
+  // even if the logout is then cancelled. Stay until the session really ends.
+  QGuiApplication::setFallbackSessionManagementEnabled(false);
+#endif
+  connect(qApp, &QGuiApplication::commitDataRequest, this, [this](QSessionManager& session) {
+    if (!modified || !session.allowsInteraction()) return;
+    if (saveChanges()) session.release();
+    else session.cancel();
+  });
+#endif
   if (legacyAppearance()) {
     QFont mainFont("monospace");
     mainFont.setPixelSize(12);
@@ -648,40 +669,21 @@ Window::Window(Document d, Options o, bool connections)
   beepTimer.setInterval(2000);
   connect(&beepTimer, &QTimer::timeout, this, [this] {
     if (engine->audible()) {
-      // A bad custom file or media backend must not silence future alarms.
-      // Keep the error diagnostic, but fall back to the ordinary system bell.
-      if (options.sound.isEmpty() || !sound || sound->error() != QMediaPlayer::NoError)
-        systemBeep();
-      else if (!soundPlaying(sound)) {
-#if defined(Q_OS_LINUX) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-        // Qt 5's GStreamer backend can truncate short Ogg sounds when
-        // seeking after EndOfMedia. Reload so every beep plays the full
-        // clip, as ALH's fresh `play` process does.
-        sound->setMedia(sound->media());
-#else
-        sound->setPosition(0);
-#endif
-        sound->play();
-      }
+      // ALH raises its compact window with every beep, so that an alarm is seen
+      // over other windows even when the sound is low. Do not cover an open menu.
+      if (runtime && runtime->isVisible() && !QApplication::activePopupWidget())
+        runtime->raise();
+      if (sound) sound->play();
+      else systemBeep();
     }
   });
   beepTimer.start();
   if (!options.sound.isEmpty()) {
-    sound = new QMediaPlayer(this);
-    sound->setObjectName("alarmSound");
-    auto reportSoundError = [this] {
-      error(QString("Cannot play alarm sound %1: %2").arg(options.sound, sound->errorString()));
-    };
-    const auto source = QUrl::fromLocalFile(QFileInfo(options.sound).absoluteFilePath());
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    sound->setAudioOutput(new QAudioOutput(sound));
-    connect(sound, &QMediaPlayer::errorOccurred, this, reportSoundError);
-    sound->setSource(source);
-#else
-    connect(sound, QOverload<QMediaPlayer::Error>::of(&QMediaPlayer::error), this,
-            reportSoundError);
-    sound->setMedia(source);
-#endif
+    // A bad custom file or media backend must not silence future alarms: the
+    // player falls back to the ordinary system bell.
+    sound = new AlarmSound(options.sound, this);
+    sound->bell = [this] { systemBeep(); };
+    sound->error = [this](const QString& s) { error(s); };
   }
   if (!options.editor)
     engine->start();
@@ -703,8 +705,7 @@ Window::~Window() {
   refreshTimer.stop();
   statusTimer.stop();
   beepTimer.stop();
-  if (sound)
-    sound->stop();
+  delete sound; // Before anything that its callbacks use.
   // The QWidget base destructor hides a visible window after the Document
   // and Engine members are destroyed; the resulting focus change makes the
   // views read their current index. Detach them first, as replace() does.
@@ -760,7 +761,7 @@ void Window::setupEngine() {
     dirty = true;
     // Stop an active clip as soon as the last audible alarm is silenced,
     // acknowledged or suppressed, without waiting for the next beep timer.
-    if (sound && soundPlaying(sound) && !engine->audible()) sound->stop();
+    if (sound && sound->isBusy() && !engine->audible()) sound->stop();
   };
   if (!logging) {
     logging = std::make_unique<Logging>(options, doc.root->name);
@@ -796,6 +797,7 @@ void Window::setupEngine() {
   // Root edits, undo/redo and reloads all replace the document through here.
   setWindowTitle((options.editor ? "Alarm Configuration Tool: " : "Alarm Handler: ") +
                  doc.root->name);
+  titleRuntime();
   if (!options.editor) {
     engine->acknowledgement = [this](Node* n) { logging->acknowledgement(n); };
     engine->alarmLog = [this](Node* n, const State& s, qint64 t) { logging->alarm(n, s, t); };
@@ -1184,7 +1186,7 @@ void Window::buildUi() {
   treeView->expand(treeModel->index(0, 0));
   treeView->setCurrentIndex(treeModel->index(0, 2));
   runtime = new QWidget(nullptr, Qt::Window);
-  runtime->setWindowTitle("Alarm Handler");
+  titleRuntime();
   runtime->setObjectName("runtimeWindow");
   runtime->setWindowIcon(windowIcon());
   if (legacyAppearance()) runtime->setFont(font());
@@ -1242,6 +1244,12 @@ void Window::buildUi() {
     setPresentationFont(runtimeButton, f);
   }
 }
+void Window::titleRuntime() {
+  // Several alarm handlers can be minimized at once. ALH titles this window
+  // "Alarm Handler" and labels its icon with the system; taskbars show titles,
+  // often cut short, so the system comes first.
+  if (runtime) runtime->setWindowTitle(doc.root->label() + " - Alarm Handler");
+}
 void Window::showInitial() {
   if (options.editor || options.mainWindow)
     show();
@@ -1262,13 +1270,39 @@ void Window::error(const QString& s) {
   showMessage(s);
   if (!options.noErrorPopup && (isVisible() || (runtime && runtime->isVisible()))) {
     if (!errorPopup) {
+      laterErrors.clear();
+      laterErrorCount = 0;
       auto popup = new QMessageBox(QMessageBox::Warning, "ALH Message", s, QMessageBox::Ok, this);
       popup->setAttribute(Qt::WA_DeleteOnClose);
+      // QMessageBox is modal by default, which would stop operators opening the
+      // window, acknowledging or silencing until they dismiss it. ALH's message
+      // can stay open. Only a modal dialog that already blocks the program needs
+      // a modal message, so that the message can still be dismissed first.
+      popup->setModal(QApplication::activeModalWidget() != nullptr);
       errorPopup = popup;
       popup->show();
-    } else
-      errorPopup->setDetailedText((errorPopup->detailedText() + "\n" + s).right(16000));
+    } else {
+      // Thousands of PVs can disconnect at once, and updating the message for
+      // each would block the program. Collect them, and list only the latest.
+      laterErrors << s.left(1000);
+      if (laterErrors.size() > 100) laterErrors.removeFirst();
+      ++laterErrorCount;
+      if (!laterErrorsPending) QTimer::singleShot(100, this, [this] { showLaterErrors(); });
+      laterErrorsPending = true;
+    }
   }
+}
+void Window::showLaterErrors() {
+  laterErrorsPending = false;
+  if (!errorPopup || laterErrors.isEmpty()) return;
+  const int omitted = laterErrorCount - laterErrors.size();
+  errorPopup->setDetailedText(
+      (omitted ? QString("%1 earlier messages are not shown here; see the operation log.\n").arg(omitted)
+               : QString()) + laterErrors.join('\n'));
+  // An open message can now be behind other windows; show the new error. Do
+  // not cover a menu, or a modal dialog that keeps the message from closing.
+  if (!QApplication::activePopupWidget() && !QApplication::activeModalWidget())
+    errorPopup->raise();
 }
 // Loading notes are shown once per file load, not for each editor round trip.
 void Window::showLoadWarnings() {
@@ -1613,11 +1647,13 @@ void Window::menus() {
     }
   });
   action(file, "&Close", [this] {
-    if (!options.editor) {
+    // As in ALH, closing the main window leaves the compact window monitoring
+    // alarms; -mainwindow makes this the way out. File → Exit always exits.
+    if (!options.editor && options.mainWindow) {
       exitApplication();
       return;
     }
-    quitting = true;
+    quitting = options.editor;
     close();
   });
   if (options.editor)
@@ -1777,6 +1813,11 @@ void Window::menus() {
       engine->setSilenceForever(yes);
       refresh();
     });
+    // Audible whatever the silence settings are, as in ALH.
+    action(setup, "Test Beep Sound", [this] {
+      if (sound) sound->play(true);
+      else systemBeep();
+    });
   }
   if (!options.editor) {
     const QHash<QString, QString> shortcuts = {
@@ -1899,7 +1940,7 @@ void Window::replace(Document d, bool snapshot) {
   groupView->setModel(nullptr);
   if (analytics) analytics->detach();
   if (notifications) notifications->detach();
-  if (sound && soundPlaying(sound)) sound->stop();
+  if (sound) sound->stop();
   engine.reset();
   ca.reset();
   doc = std::move(d);
@@ -3513,6 +3554,14 @@ bool Window::eventFilter(QObject* object, QEvent* event) {
   }
   return QMainWindow::eventFilter(object, event);
 }
+bool Window::saveChanges() {
+  if (!modified) return true;
+  const auto answer =
+      QMessageBox::question(this, "Exit ALH", "Save configuration changes?",
+                            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+  if (answer == QMessageBox::Save) save();
+  return answer == QMessageBox::Discard || (answer == QMessageBox::Save && !modified);
+}
 void Window::closeEvent(QCloseEvent* event) {
   // ALH prevents sender exit while a broadcast is being delivered. Otherwise
   // the last window can end the event loop before peers see Reload/Stop Logging.
@@ -3527,23 +3576,10 @@ void Window::closeEvent(QCloseEvent* event) {
     event->ignore();
     return;
   }
-  if (modified) {
-    auto answer =
-        QMessageBox::question(this, "Exit ALH", "Save configuration changes?",
-                              QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
-    if (answer == QMessageBox::Cancel) {
-      event->ignore();
-      quitting = false;
-      return;
-    }
-    if (answer == QMessageBox::Save) {
-      save();
-      if (modified) {
-        event->ignore();
-        quitting = false;
-        return;
-      }
-    }
+  if (!saveChanges()) {
+    event->ignore();
+    quitting = false;
+    return;
   }
   if (runtime) {
     // Close the visible compact window so Qt can emit lastWindowClosed even

@@ -16,7 +16,7 @@ The browser searches the selected current log and its `.yyyy-MM-dd` siblings. It
 
 | View | Use it for |
 | --- | --- |
-| Alarm log | Alarm status/severity transitions and global acknowledgement changes. Value-only updates do not create alarm records. |
+| Alarm log | Alarm status/severity transitions and global acknowledgement changes. Value changes without an alarm change create no records. If the disk is full, the failure is reported once; when writing works again, the operation log states how many records were not saved. |
 | Operator log | Operator changes, actions, and runtime errors. This file appends independently of the bounded alarm ring. |
 | Current alarm history | The 100 most recent in-memory history entries, separate from the files. |
 | Live log-file viewer | Viewing the current file separately from a historical search. |
@@ -24,7 +24,8 @@ The browser searches the selected current log and its `.yyyy-MM-dd` siblings. It
 Choose **View → Alarm Log File** or **Operation Log File** for a live tail of up to
 **10,000 records or 2.5 MiB**. The viewer follows changes to the log destination
 and daily rollover with `-T`. A valid alarm checkpoint preserves insertion order
-after the ring wraps, including records with identical timestamps. Without a
+after the ring wraps, including records with identical timestamps. A log that only
+grows is read from its end, so a large file opens at once. For a wrapped file without a
 matching checkpoint, the viewer scans the file and retains the newest timestamps
 before applying its limits; equal timestamps retain physical order. Use the
 historical browser to search older records.

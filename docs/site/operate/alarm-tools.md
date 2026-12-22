@@ -55,7 +55,9 @@ contents panes. A match hidden by the display filter is reported instead.
 Select a group or channel and choose **View → Alarm Details…** (**Ctrl+D**).
 The window follows the selection, like Properties, and updates every second:
 
-- severity, status, value, unacknowledged severity and time of the last change;
+- severity, status, unacknowledged severity and time of the last change, and the
+  current value, read every two seconds. If the value at the last alarm change
+  differs, it is shown too. For `pva://` channels the received value is shown;
   the unacknowledged severity is the one the main window shows, and one hidden
   by the channel's mask (such as the IOC's in global mode with NoAck) is noted
   as underlying;

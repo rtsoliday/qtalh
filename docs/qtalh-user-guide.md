@@ -58,8 +58,13 @@ to ring its bell, acknowledge an alarm drill, and celebrate the all-clear.
 
 Without `-mainwindow`, runtime starts with a compact facility button. Click it
 to open the main tree and group contents. Closing the main runtime window hides
-it while monitoring continues. Closing the compact window or using File
-Exit/Close asks for confirmation before stopping that runtime.
+it while monitoring continues, and so does **File → Close**. Closing the compact
+window or using **File → Exit** asks for confirmation before stopping that runtime.
+With `-mainwindow`, closing the main window asks as well. The compact
+window comes to the front with every alarm beep; silencing the alarm stops this.
+Its title begins with the facility name, to tell several systems apart in a task
+bar. Logging out of the desktop ends QtALH without a question, except that an
+editor with unsaved changes asks whether to save them.
 
 When rows showing an active or unacknowledged alarm are scrolled out of either
 pane, a bar along the bottom of that pane shows **▲** with their count and highest
@@ -115,6 +120,7 @@ current thresholds. **View → Runtime Overrides…** lists and restores them.
 With operation logging enabled, QtALH records changes to the facility threshold,
 including a restore. Audible alarms repeat at two-second intervals. A custom
 sound finishes before it repeats and stops immediately when no alarm is audible.
+**Setup → Test Beep Sound** plays the sound once, whatever the silence settings.
 
 ### Preview guidance and commands
 
@@ -122,8 +128,8 @@ Hover over a **G** button to read the configured guidance text. A configured URL
 or filename is also shown, without fetching its content. Click G or use Ctrl+G
 to open the guidance. Hover over **P** to preview the command that clicking it
 will launch; menus list each action and command, with `MASTER_ONLY` restrictions
-identified. Previews show the effective `qtedm` command when a leading `medm`
-executable is substituted. Hovering never opens guidance or executes commands.
+identified. Previews show the effective `qtedm` command when `medm` is
+substituted. Hovering never opens guidance or executes commands.
 These tooltips work with both the modern and Motif appearances.
 
 ## Timed shelving
@@ -205,7 +211,7 @@ INCLUDE paths retain their separate configuration-directory rule.
 | `-caputackt` | In global active mode, write each record's configured transient acknowledgement (ACKT) setting once, when a configured channel first becomes writable after startup or reload. This includes an IOC that connects, or grants write access, later. Force PVs can also write ACKT without it; see `$FORCEPV`. |
 | `-D` | Disable alarm and operation **file** logging. Does not disable CA writes or configured helper queues. |
 | `-s` | Start with Silence Forever enabled, so the status area (and, without `-maskcolor`, the alarm panes) starts blue; it can be changed in Setup. |
-| `-p file` | Play a local audio file instead of the system beep. Formats depend on the installed Qt Multimedia backend; the suite exercises Ogg/Vorbis. |
+| `-p file` | Play a local audio file instead of the system beep. Formats depend on the installed Qt Multimedia backend; the suite exercises Ogg/Vorbis. The file is played by a second process, listed as `qtalh --alarm-sound file`, so that a stuck sound server cannot stop the alarm handler. The system beep is used whenever that process cannot play. |
 | `-f dir` | Configuration and INCLUDE directory. Default: `ALARMHANDLER`, or the working directory (`.`). |
 | `-l dir` | Log directory. Default: the configuration directory. Create it before starting. |
 | `-a file` | Alarm filename, relative to the log directory unless absolute or explicitly prefixed with `./` or `../`. Default: `ALH-default.alhAlarm`. |
@@ -221,7 +227,7 @@ INCLUDE paths retain their separate configuration-directory rule.
 | `-filter no\|active\|unack` | Initial display filter; default `no`. Active includes active or unacknowledged alarms. Filtering does not stop monitoring. |
 | `-mainwindow` | Open the main runtime window at startup. |
 | `-maskcolor` | Show masks with Cancel, Disable or NoAck set in blue; timed silence and Silence Forever then color only the status area. |
-| `-noerrorpopup` | Suppress error message boxes; errors still appear in the window message area, Qt diagnostic output, and operation log when logging is enabled. |
+| `-noerrorpopup` | Suppress error message boxes while running (they do not block other windows); errors still appear in the window message area, Qt diagnostic output, and operation log when logging is enabled. |
 | `-notifications` | Start with notifications enabled: this configuration's saved subscriptions and those declared in the configuration file. Without it, every runtime starts with notifications paused. |
 | `-desc_field` | Subscribe to each channel record's `.DESC` field for descriptions. |
 | `-debug` | Timestamped startup, alarm, CA, command, logging, and broadcast diagnostics on stderr. Default: off. |
@@ -427,9 +433,9 @@ rather than applying them to the INCLUDE's parent group.
 
 | Directive | Arguments and behavior |
 | --- | --- |
-| `$ALIAS` | Display label text; the underlying PV/group name is unchanged. |
+| `$ALIAS` | Display label text; the underlying PV/group name is unchanged. Without text, the name is shown and loading and `--validate` warn. |
 | `$GUIDANCE` | URL or filename, opened externally. Relative guidance files resolve from the document directory. With no inline value, read text through `$END` into a guidance dialog; a text line may not begin with `$`. Multiple inline blocks on a node are combined in order. |
-| `$COMMAND` | Related command, or `label ! command ! label ! command` menu pairs. Commands starting with `medm` (including a quoted or absolute executable path) silently launch `qtedm` from `PATH` instead, preserving arguments. Configuration text is unchanged. This substitution also applies to severity/status commands. |
+| `$COMMAND` | Related command, or `label ! command ! label ! command` menu pairs. `medm` at the start of a command, or after an unquoted `;`, `&` or `\|` (including a quoted or absolute executable path), silently launches `qtedm` from `PATH` instead, preserving arguments. Configuration text is unchanged. This substitution also applies to severity/status commands. |
 | `$BEEPSEVERITY` | Facility beep threshold (default MINOR); may occur before the root. |
 | `$BEEPSEVR` | Threshold for the current node; ancestor thresholds also apply. The last directive on a node wins. |
 | `$HEARTBEATPV` | `pv [interval_seconds [short_integer_value]]`; defaults 1 second and value 1. The first heartbeat in the facility, including includes, wins. Writes require global active mode. |
@@ -440,7 +446,7 @@ rather than applying them to the INCLUDE's parent group.
 | `$FORCEPV_CALC_A` through `$FORCEPV_CALC_L` | Numeric constants or PV inputs for CALC, twelve as in EPICS. Legacy ALH reads only A through F, and its calculation reads undefined values for G through L, so loading and `--validate` warn when G through L are used. An input is a constant only when the whole token is a number (`0`, `-2`, `2e0`); other tokens, including names beginning with a digit such as `1ID:gate`, are PVs. ALH used a token's leading number instead (see the [compatibility inventory](qtalh-compatibility.md)). Unspecified inputs default to zero; all named PV inputs must become available before evaluation. |
 | `$SEVRCOMMAND` | `UP_severity command` or `DOWN_severity command`, matching direction and destination severity; `ANY` matches any change in that direction, `UP_ALARM` matches leaving NO_ALARM. QtALH warns on load and during `--validate` that `DOWN_ALARM` never runs. Use `DOWN_NO_ALARM` when an alarm clears or `DOWN_ANY` for any decrease. Channel startup is evaluated from ERROR, matching ALH. Repeat to add commands. |
 | `$STATCOMMAND` | `status command`; channel only, runs when entering that status. Repeat to add commands. Status names follow EPICS alarm names and the additional connection/access states in `qtalh/core/model.cc`. |
-| `$ALARMCOUNTFILTER` | `count seconds`; channel only. Omitted count and seconds each default to 1. Legacy alarm count/time filtering: count -1 delays alarm onset, 0 also holds clearing transitions, positive counts track repeated alarm edges within the interval. Zero seconds disables filtering. Accepted count range: -1 through 1,000,000; seconds must be a nonnegative integer. |
+| `$ALARMCOUNTFILTER` | `count seconds`; channel only. Omitted count and seconds each default to 1. Legacy alarm count/time filtering: count -1 delays alarm onset, 0 also holds clearing transitions, positive counts track repeated alarm edges within the interval, in whole clock seconds as in ALH. Zero seconds disables filtering. Accepted count range: -1 through 1,000,000; seconds must be a nonnegative integer. |
 | `$NOTIFY_EMAIL` | `name recipient[,recipient...] [from=address] [program=path]`; a notification destination for the whole file. Without `from=` the sender is `qtalh@` and the host name; without `program=`, the local `sendmail`. QtALH only; see [notifications](site/operate/notifications.md#define-notifications-in-the-configuration-file). |
 | `$NOTIFY_WEBHOOK` | `name https-url\|env:VARIABLE [bearer=env:VARIABLE]`; a webhook destination for the whole file. QtALH only. |
 | `$NOTIFY` | `severity [delay:]destination[,destination...] [delay:destination...] [pv=wildcard] [cooldown=seconds] [resolution] [name=text]`; a subscription for the node and everything beneath it. The first stage defaults to no delay; each later stage needs a delay in seconds, increasing. QtALH only. |
@@ -458,6 +464,8 @@ also read.
 Force and reset values must be finite numbers; `NaN`, infinity, and numeric
 overflow are rejected when loading a configuration or applying editor changes.
 The reset value also accepts `NE`, which retains its existing meaning.
+A Force PV whose value becomes `NaN` while running releases an `NE` mask; one that
+disconnects leaves the mask unchanged.
 Scalar Force PV values compare at double precision; CALC force/reset values
 compare at float precision. For `NE` (or reset equal to force), Qt consistently
 uses float precision to recognize the previous forced CALC value before resetting.
@@ -486,8 +494,8 @@ outage, until the PV becomes writable or a write to it succeeds. A `pva://`
 output reports it once per outage too, until the PV connects or a write to it
 completes. After startup, a reload or File > Open, a `$SEVRPV` update made
 before its output has connected is written when the output connects with write
-access. It is reported if the output is still unconnected after one second, or
-when it connects without write access.
+access. It is reported if the output is still unconnected one second after the
+last first connection of any PV, or when it connects without write access.
 A failed Channel Access alarm read displays `READ / ERROR` and marks the
 observation unavailable until a fresh valid alarm sample arrives. Like a
 disconnection, it is logged and runs ERROR severity commands; it also runs a
@@ -751,12 +759,16 @@ preventing file logging. Windows does not build these helpers and rejects
 | EPICS headers/libraries not found | Build Base first; set `EPICS_BASE` and `EPICS_HOST_ARCH` to that installation. See [build discovery](../README.md#linux-and-macos). |
 | Qt modules or build tools missing | Install matching Widgets, Network, PrintSupport, and Multimedia development files; tests also need Qt Test. Use `QT_VERSION=5` or `6` consistently and matching `moc`/`rcc`. |
 | Cannot open a display | Use the native GUI session or a working X11 display. Use `--validate` for a headless syntax check; test targets supply offscreen mode where appropriate. |
+| "Alarm Handler Did Not Start" | The configuration or a command-line option is invalid, and no alarms are monitored. Correct the line or option named in the message; check a configuration with `--validate` before using it. |
+| Channels show `<NO_ALARM,ERROR>` after a start or reload | These PVs have not connected yet. QtALH waits until no PV has made its first connection for one second before it reports the rest as `NOT_CONNECTED`, so that a slow start raises no false alarms. A large configuration on a slow network can take many seconds. |
 | Channel remains ERROR | Verify the PV name, IOC availability, CA address environment (PVA environment for `pva://` names), and read access. `-debug -noerrorpopup` exposes connection/access diagnostics on stderr. |
 | Acknowledgement or output PV does not change | Check local/global/passive mode and IOC write access. Failed acknowledgements remain visible; manual ACKT changes require an explicit retry. A refused `$ACKPV` stays pending in **View → Runtime Overrides…** until a **Retry ACKPV** submission is accepted, or Cancel or a reload discards it. |
 | "Channel Access Exception" messages | Asynchronous CA errors, such as an IOC rejecting a write or a lost virtual circuit, are reported in the message area and operation log (and as a popup unless `-noerrorpopup`), as in ALH. After 25 reports one "Too many exceptions" notice is shown; later exceptions are printed only. |
 | Cannot open logs or lock files | Create the parent directory and check permissions on the selected files and checkpoint sidecar. A failed log destination change preserves the current destination. `Cannot lock logging lock file` means the lock file opened but its filesystem rejected POSIX locks (for example, NFS without a lock service); the instance stays Slave, so place the `-Lfile` lock on a filesystem with lock support. |
 | "Open files are near this process's limit" | On Linux and macOS, QtALH raises its soft open-file limit to the hard limit at startup and warns when 80% of it is in use (again only after use falls below 70%). Commands and notification mailers it starts keep the original limit; programs opened through the desktop, and a `caRepeater` that Channel Access starts, inherit the raised one. Ask the administrator to raise the hard limit (`ulimit -Hn`), or split a very large configuration. |
-| Sound fails | Check the audio path, Qt Multimedia plugins/backend, output device, Silence Forever, and beep threshold. Muted fixture playback verifies decoding, not speaker output. |
+| The value of a channel is out of date | Lists and logs show the value at the last alarm change, as in ALH. **View → Alarm Details…** reads the current value. |
+| Alarm records are missing after a full disk | A failed alarm log write is reported once per outage. When writing works again, the operation log states how many records were not saved. |
+| Sound fails | The system beep replaces a sound that cannot be played, and the reason is reported once. **Setup → Test Beep Sound** tries it again. Check the audio path, Qt Multimedia plugins/backend, output device, Silence Forever, and beep threshold. Muted fixture playback verifies decoding, not speaker output. |
 | Helper or visual tests fail | Check the [test prerequisites](../qtalh/tests/README.md); missing rpcbind, legacy executables, softIoc, or X11 are failures, not skipped coverage. |
 
 For developer orientation, `qtalh/core/` contains parsing and alarm state,

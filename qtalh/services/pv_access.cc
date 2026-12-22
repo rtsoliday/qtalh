@@ -688,6 +688,24 @@ bool PvAccess::canWrite(const QString& name) const {
       return true;
   return false;
 }
+bool PvAccess::hasNumber(const QString& name, const void* tag) const {
+  for (auto c : channelsByName.value(name))
+    if (!c->cancelled && c->haveNumber &&
+        std::any_of(c->numbers.begin(), c->numbers.end(), [&](const auto& n) { return n.tag == tag; }))
+      return true;
+  return false;
+}
+bool PvAccess::updatePending(const QString& name, const void* tag) const {
+  for (auto c : channelsByName.value(name)) {
+    const auto observer = c->observers.constFind(tag);
+    if (!c->alarm || c->cancelled || observer == c->observers.cend() || observer->cancelled)
+      continue;
+    // A new observer of a shared monitor is sent the latest event separately.
+    return c->connectionDeadline ||
+           (c->connected && (c->awaitingUpdate || (c->haveObservation && !observer->delivered)));
+  }
+  return false;
+}
 bool PvAccess::put(const QString& n, double v, WriteKind kind) {
   if (options.debug)
     debugLog(true, "PVA", QString("put %1 value=%2 kind=%3%4").arg(n).arg(v, 0, 'g', 17)
@@ -774,6 +792,7 @@ void PvAccess::cancel(const QString& n, const void* tag) {
       c->cancelled = !active;
       if (!active) {
         c->haveLast = c->haveObservation = false;
+        c->awaitingUpdate = true;
         c->ops->stopMonitor();
       }
     }
@@ -815,7 +834,7 @@ void PvAccess::cancelNumbers(const void* tag) {
 }
 void PvAccess::clear() {
   deadlineTimer.stop();
-  nextDeadline = 0;
+  nextDeadline = connectionQuietUntil = 0;
   readsByItem.clear();
   reads.clear();
   channelsById.clear();
@@ -832,7 +851,8 @@ void PvAccess::clear() {
   // Acknowledgement state outlives monitors, as an IOC record's ACKS does.
 }
 void PvAccess::noteDeadline(const Channel* c) {
-  qint64 deadline = c->cancelled ? 0 : c->connectionDeadline;
+  qint64 deadline = c->cancelled || !c->connectionDeadline
+      ? 0 : qMax(c->connectionDeadline, connectionQuietUntil);
   if (c->putDeadline && (!deadline || c->putDeadline < deadline)) deadline = c->putDeadline;
   if (!deadline || (nextDeadline && deadline >= nextDeadline))
     return;
@@ -847,7 +867,8 @@ void PvAccess::checkDeadlines() {
     return;
   }
   nextDeadline = 0;
-  // A PV that never existed sends no disconnect; report it after one second.
+  // A PV that never existed sends no disconnect; report it after one second in
+  // which no other PV made its first connection.
   QVector<quint64> expired;
   QVector<quint64> writes;
   for (auto& c : channels)
@@ -862,7 +883,8 @@ void PvAccess::checkDeadlines() {
       if (!self) return;
     }
   for (auto& c : channels)
-    if (!c->cancelled && c->connectionDeadline && now >= c->connectionDeadline) {
+    if (!c->cancelled && c->connectionDeadline &&
+        now >= qMax(c->connectionDeadline, connectionQuietUntil)) {
       c->connectionDeadline = 0;
       if (!c->connected)
         expired.push_back(c->id);
@@ -914,8 +936,11 @@ void PvAccess::publishRecords() {
 }
 void PvAccess::connected(Channel* c) {
   debugLog(options.debug, "PVA", c->name + " connected");
-  c->connected = true;
-  c->connectionDeadline = 0;
+  c->connected = c->awaitingUpdate = true;
+  if (c->connectionDeadline) {
+    c->connectionDeadline = 0;
+    connectionQuietUntil = monotonicNow() + 1000;
+  }
   writeUnavailable.remove(c->name);
   const auto id = c->id;
   QPointer<PvAccess> self(this);
@@ -956,7 +981,7 @@ void PvAccess::disconnected(Channel* c) {
 void PvAccess::monitorFailed(Channel* c, const QString& message) {
   if (c->cancelled)
     return;
-  c->haveLast = false;
+  c->haveLast = c->awaitingUpdate = false;
   const auto id = c->id;
   QPointer<PvAccess> self(this);
   if (const auto callback = c->alarm)
@@ -1007,6 +1032,7 @@ void PvAccess::sample(Channel* c, const Sample& s) {
   }
   c->last = {s.status, s.severity, r.acks, r.ackt, s.text};
   c->haveLast = true;
+  c->awaitingUpdate = false;
   const auto callback = c->alarm;
   callback(c->last);
 }

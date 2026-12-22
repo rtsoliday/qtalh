@@ -520,6 +520,8 @@ void Window::alarmDetails() {
   dialogHeading(layout, n->group ? "Group Name:" : "Channel Name:", n->label());
   auto form = new QFormLayout;
   form->setHorizontalSpacing(legacyAppearance() ? 8 : 14);
+  // Otherwise dates and values wrap at about half their length, and are cut off.
+  form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   layout->addLayout(form);
   auto field = [&](const QString& label, const QString& name) {
     auto value = new QLabel;
@@ -564,6 +566,7 @@ void Window::alarmDetails() {
                 "alarm-details");
   // Limit values feed the explanation; they belong to this build of the window.
   auto limitValues = std::make_shared<QHash<QString, QString>>();
+  auto current = std::make_shared<QString>(); // The value just read from the IOC.
   auto update = [=] {
     const auto& s = engine->state(n);
     const auto shown = engine->presentation(n);
@@ -577,18 +580,20 @@ void Window::alarmDetails() {
                         ? QString()
                         : "  (underlying " + severityName(underlying) + ", ignored by the mask)"));
     if (status) status->setText(statusName(s.status));
-    if (value) value->setText(s.value);
+    if (value)
+      value->setText(current->isEmpty() || *current == s.value ? s.value
+                         : QString("%1  (%2 at the last alarm change)").arg(*current, s.value));
     if (changed) changed->setText(localTime(s.changedAt));
     if (counts)
       counts->setText(QString("%1 ERROR, %2 INVALID, %3 MAJOR, %4 MINOR, %5 normal%6")
                           .arg(shown.counts[4]).arg(shown.counts[3]).arg(shown.counts[2])
                           .arg(shown.counts[1]).arg(shown.counts[0])
                           .arg(shown.shelved ? QString("; %1 shelved").arg(shown.shelved) : QString()));
-    QString current = s.mask.text();
+    QString maskText = s.mask.text();
     if (n->group)
-      for (int i = 0; i < 5; ++i) current[i] = s.maskCounts[i] ? QString("CDATL")[i] : QChar('-');
-    mask->setText(n->group ? current + " (channels with each setting)"
-                           : current + (current == n->mask.text() ? QString()
+      for (int i = 0; i < 5; ++i) maskText[i] = s.maskCounts[i] ? QString("CDATL")[i] : QChar('-');
+    mask->setText(n->group ? maskText + " (channels with each setting)"
+                           : maskText + (maskText == n->mask.text() ? QString()
                                                                    : "  (configured " + n->mask.text() + ")"));
     const int configured = configuredBeep.value(n, 1);
     beep->setText(severityName(s.beepThreshold) +
@@ -604,7 +609,11 @@ void Window::alarmDetails() {
                 .arg(active).arg(active == 1 ? "" : "s").arg(waiting)
           : QString("No channel in this group is in alarm."));
     } else
-      explanation->setText(explain(s, *limitValues));
+    {
+      auto present = s;
+      if (!s.severity && !current->isEmpty()) present.value = *current;
+      explanation->setText(explain(present, *limitValues));
+    }
   };
   update();
   // Owned by window content, so a rebuild for a new selection replaces it.
@@ -612,6 +621,33 @@ void Window::alarmDetails() {
   timer->setInterval(1000);
   connect(timer, &QTimer::timeout, explanation, update);
   timer->start();
+  if (value && ca && !isPvaName(n->name)) {
+    // As in ALH, a CA alarm channel reports only alarm changes, so its state
+    // holds the value of the last one. Read the present value for this window.
+    auto reading = std::make_shared<bool>(false);
+    QPointer<QLabel> target = value;
+    auto readValue = [this, n, target, current, reading, update] {
+      if (*reading || !ca || !target) return;
+      const auto& s = engine->state(n);
+      // Do not search the network again for a PV that is not connected.
+      if (s.mask[Cancel] || !s.initialized || s.pending.severity == ErrorSeverity) {
+        current->clear();
+        return;
+      }
+      *reading = true;
+      ca->readStrings({n->name}, [=](QHash<QString, QString> read) {
+        *reading = false;
+        if (!target) return;
+        *current = read.value(n->name);
+        update();
+      });
+    };
+    auto valueTimer = new QTimer(explanation);
+    valueTimer->setInterval(2000);
+    connect(valueTimer, &QTimer::timeout, explanation, readValue);
+    valueTimer->start();
+    readValue();
+  }
   if (limits && ca) {
     const auto record = n->name.section('.', 0, 0);
     QPointer<QLabel> target = limits;

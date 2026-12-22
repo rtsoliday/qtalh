@@ -65,9 +65,12 @@ struct FakePv : PvService {
   QVector<Write> writes;
   bool writable = true;
   QSet<QString> unwritable;
+  QSet<QString> pending; // Reconnected PVs whose current alarm has not arrived.
   QStringList cancelled;
   QHash<QString, std::function<void(Event)>> alarms;
   QHash<QString, std::function<void(double)>> numbers;
+  QSet<QString> connected; // PVs that last sent a value, for real NaN values.
+  bool hasNumber(const QString& n, const void* = nullptr) const override { return connected.contains(n); }
   void monitor(const QString& n, std::function<void(Event)> f, const void* = nullptr) override {
     alarms[n] = f;
   }
@@ -85,6 +88,9 @@ struct FakePv : PvService {
   bool put(const QString& n, double v, WriteKind k = WriteKind::Value) override {
     writes.push_back({n, v, k});
     return writable && !unwritable.contains(n);
+  }
+  bool updatePending(const QString& n, const void* = nullptr) const override {
+    return pending.contains(n);
   }
   void cancel(const QString& n, const void* = nullptr) override {
     cancelled << n;
@@ -372,7 +378,7 @@ private slots:
         QCOMPARE(e.state(target).forceCurrent, -999.0); // Await all named inputs.
         pv.numbers["other"](7);
         if (nonfiniteResult) {
-          QCOMPARE(e.state(target).forceCurrent, -999.0);
+          QVERIFY(!std::isfinite(e.state(target).forceCurrent));
           QVERIFY(!e.state(n).mask[Disable]); // Never force from a NaN/Inf result.
           e.setMask(n, Mask::parse("D"));
         } else {
@@ -387,6 +393,68 @@ private slots:
         QCOMPARE(e.state(target).forceCurrent, 0.0);
         QVERIFY(!e.state(n).mask[Disable]); // Re-evaluation repairs B and resets.
       }
+  }
+
+  void nanForceValueReleasesMask_data() {
+    QTest::addColumn<bool>("calc"); QTest::addColumn<QString>("reset");
+    QTest::newRow("scalar-ne") << false << "NE";
+    QTest::newRow("scalar-number") << false << "0";
+    QTest::newRow("calc-ne") << true << "NE";
+  }
+  void nanForceValueReleasesMask() {
+    // ALH compares a NaN from the PV like any other value: it differs from the
+    // force value, which releases an NE mask. A disconnected PV has no value.
+    QFETCH(bool, calc); QFETCH(QString, reset);
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$FORCEPV " + QString(calc ? "CALC" : "source") +
+                         " D 1 " + reset + '\n' +
+                         (calc ? "$FORCEPV_CALC A\n$FORCEPV_CALC_A source\n" : ""));
+    FakePv pv; Engine e(d, {}, &pv); e.start(); auto n = d.channels()[0];
+    pv.connected << "source";
+    pv.numbers["source"](1); QVERIFY(e.state(n).mask[Disable]);
+    pv.connected.clear();
+    pv.numbers["source"](nan); QVERIFY(e.state(n).mask[Disable]);
+    pv.connected << "source";
+    pv.numbers["source"](1); QVERIFY(e.state(n).mask[Disable]);
+    pv.numbers["source"](nan); QCOMPARE(e.state(n).mask[Disable], reset != "NE");
+    pv.numbers["source"](1); QVERIFY(e.state(n).mask[Disable]);
+  }
+  void countFilterUsesWholeSeconds_data() {
+    QTest::addColumn<int>("phase"); QTest::addColumn<int>("span"); QTest::addColumn<bool>("reported");
+    QTest::newRow("5.3 s within 5 whole seconds") << 0 << 5300 << true;
+    QTest::newRow("5.3 s across 6 whole seconds") << 800 << 5300 << false;
+    QTest::newRow("5.9 s within 5 whole seconds") << 50 << 5900 << true;
+    QTest::newRow("6 s") << 0 << 6000 << false;
+    QTest::newRow("5 s") << 999 << 5000 << true;
+  }
+  void countFilterUsesWholeSeconds() {
+    QFETCH(int, phase); QFETCH(int, span); QFETCH(bool, reported);
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER 1 5\n");
+    Engine e(d); auto n = d.channels()[0];
+    // The monotonic clock is not aligned with wall-clock seconds.
+    const qint64 start = 1000000 + phase; qint64 time = start;
+    e.now = [&] { return time; }; e.monotonicNow = [&] { return time - 777123; };
+    e.event(n, {});
+    // Two edges fill a "1 5" filter; the third is compared with the first.
+    e.event(n, {3, 2, 2, 1, "pulse"});
+    time = start + 200; e.event(n, {0, 0, 2, 1, "clear"});
+    QCOMPARE(e.state(n).unack, 0);
+    time = start + span; e.event(n, {3, 2, 2, 1, "pulse"});
+    QCOMPARE(e.state(n).unack, reported ? 2 : 0);
+  }
+  void emptyAliasIsIgnored() {
+    const QString text = "GROUP NULL root\n$ALIAS\nCHANNEL root pv\n$ALIAS \n$COMMAND run\nCHANNEL root named\n$ALIAS Name\n";
+    auto d = parseConfig(text);
+    QCOMPARE(d.root->label(), QString("root"));
+    QCOMPARE(d.channels()[0]->label(), QString("pv"));
+    QCOMPARE(d.channels()[0]->option("COMMAND"), QString("run"));
+    QCOMPARE(d.channels()[1]->label(), QString("Name"));
+    QCOMPARE(d.warnings.size(), 2);
+    QVERIFY2(d.warnings[1].startsWith("Line 4: $ALIAS has no text"), qPrintable(d.warnings[1]));
+    // Saving keeps the lines, and the result still loads.
+    const auto saved = parseConfig(writeCheckedConfig(d, ConfigText::Edit));
+    QCOMPARE(saved.channels()[0]->label(), QString("pv"));
+    QCOMPARE(saved.channels()[0]->option("COMMAND"), QString("run"));
   }
 
   void forceApplyPreservesStatefulCalculation() {
@@ -3718,6 +3786,162 @@ $GUIDANCE https://example.invalid/guide
     pv.alarms[n->name]({3, 2, 2, 1, "2"});
     QCOMPARE(e.state(n).unack, 2);
     QVERIFY(e.audible());
+  }
+  void releasedMaskAfterOutage_data() {
+    QTest::addColumn<bool>("global"); QTest::addColumn<bool>("group");
+    QTest::addColumn<QString>("mask"); QTest::addColumn<QString>("state");
+    for (bool global : {false, true}) for (bool group : {false, true})
+      for (auto mask : {"D", "DA", "CD", "A"}) for (auto state : {"normal", "alarm", "disconnected"})
+        QTest::newRow(qPrintable(QString("%1-%2-%3-%4").arg(global ? "global" : "local",
+            group ? "group" : "channel", mask, state))) << global << group << QString(mask) << QString(state);
+  }
+  void releasedMaskAfterOutage() {
+    // An IOC reboot can deliver a released Force PV before the current alarms of
+    // the channels it had masked. Their cached ERROR describes the finished
+    // outage and must not be logged, sounded, latched or sent to commands.
+    QFETCH(bool, global); QFETCH(bool, group); QFETCH(QString, mask); QFETCH(QString, state);
+    auto d = parseConfig("GROUP NULL root\n$SEVRCOMMAND UP_ANY group-up\nCHANNEL root pv\n"
+                         "$SEVRCOMMAND UP_ANY channel-up\n$SEVRPV output\n");
+    FakePv pv; Engine e(d, {global}, &pv); e.start();
+    auto n = d.channels()[0], target = group ? d.root.get() : n;
+    // The record still has an unacknowledged alarm from before the outage.
+    e.event(n, {0, 0, 2, 1, "0"});
+    e.setMask(target, Mask::parse(mask == "CD" ? "D" : mask), true);
+    e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+    if (mask == "CD") e.setMask(target, Mask::parse(mask), true);
+    QStringList commands; QVector<int> logged;
+    e.command = [&](QString command) { commands << command; };
+    e.alarmLog = [&](Node*, const State& s, qint64) { logged << s.severity; };
+    if (state != "disconnected") pv.pending.insert("pv");
+    pv.writes.clear();
+    e.resetMask(target, true);
+    if (state == "disconnected") {
+      // A real, continuing outage is still announced.
+      QCOMPARE(e.state(n).severity, 4); QCOMPARE(e.state(n).unack, 4); QVERIFY(e.audible());
+      QCOMPARE(logged, mask == "A" ? QVector<int>() : QVector<int>({4}));
+      QCOMPARE(commands, mask == "A" ? QStringList() : QStringList({"channel-up", "group-up"}));
+      return;
+    }
+    QCOMPARE(commands, QStringList()); QCOMPARE(logged, QVector<int>());
+    for (const auto& write : pv.writes) {
+      QVERIFY(write.kind != WriteKind::Acknowledge); // Never acknowledge with a stale ACKS.
+      if (write.kind == WriteKind::Severity) QCOMPARE(write.value, 0.0);
+    }
+    if (mask != "A") {
+      QCOMPARE(e.state(n).severity, 0); QCOMPARE(e.state(n).unack, 0);
+      QVERIFY(!e.audible());
+      QVERIFY(e.state(n).awaitingObservation);
+      QVERIFY(!e.channelUpdate(n).available); // Not evidence of a healthy PV.
+    }
+    QVERIFY(e.state(n).unack < 4);
+    pv.pending.clear();
+    e.event(n, state == "alarm" ? Event{3, 2, 2, 1, "95"} : Event{0, 0, 0, 1, "1"});
+    QVERIFY(!logged.contains(4));
+    QCOMPARE(e.state(n).severity, state == "alarm" ? 2 : 0);
+    QCOMPARE(e.state(n).unack, state == "alarm" ? 2 : 0);
+    QCOMPARE(e.audible(), state == "alarm");
+    if (mask != "A")
+      QCOMPARE(commands, state == "alarm" ? QStringList({"channel-up", "group-up"}) : QStringList());
+    // The log already holds the outage, so it must also show how it ended, once.
+    QCOMPARE(logged, QVector<int>({state == "alarm" ? 2 : 0}));
+    e.event(n, state == "alarm" ? Event{3, 2, 2, 1, "96"} : Event{0, 0, 0, 1, "2"});
+    QCOMPARE(logged.size(), 1);
+    // Aggregates stay balanced through the deferred transition.
+    QCOMPARE(e.state(d.root.get()).counts[4], 0);
+    QCOMPARE(e.state(d.root.get()).counts[state == "alarm" ? 2 : 0], 1);
+    QCOMPARE(e.presentation(d.root.get()).unack, state == "alarm" ? 2 : 0);
+  }
+  void recoveryAfterReleasedMaskIsLogged() {
+    // Filtered channels take other paths to their first event after an outage.
+    // Cancelling ends the outage without a record, as in ALH. An outage that was
+    // not logged, because the mask included NoLog, has no recovery to log either.
+    for (const QString end : {"normal", "transient", "brief alarm", "alarm", "no log", "cancel",
+                              "unlogged outage"}) {
+      auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n$ALARMCOUNTFILTER 1 5\n");
+      FakePv pv; Engine e(d, {true}, &pv);
+      qint64 clock = 1000;
+      e.now = e.monotonicNow = [&] { return clock; };
+      QVector<int> logged;
+      e.alarmLog = [&](Node*, const State& s, qint64) { logged << s.severity; };
+      e.start(); auto n = d.channels()[0];
+      e.event(n, {0, 0, 0, 1, "0"});
+      e.setMask(n, Mask::parse(end == "unlogged outage" ? "DL" : "D"), true);
+      e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+      clock += 6000; e.tick();
+      QCOMPARE(e.state(n).severity, 4);
+      QCOMPARE(logged, end == "unlogged outage" ? QVector<int>() : QVector<int>({4}));
+      pv.pending.insert("pv"); logged.clear();
+      e.resetMask(n, true);
+      QCOMPARE(logged, QVector<int>());
+      if (end == "no log") e.setMask(n, Mask::parse("L"));
+      if (end == "cancel") { e.setMask(n, Mask::parse("C")); e.setMask(n, {}); }
+      if (end == "brief alarm" || end == "alarm") e.event(n, {3, 2, 0, 1, "95"});
+      QCOMPARE(logged, QVector<int>());
+      if (end == "alarm") { clock += 6000; e.tick(); }
+      else e.event(n, {0, 0, end == "transient" ? 2 : 0, 1, "1"});
+      QCOMPARE(logged, end == "alarm" ? QVector<int>({2}) :
+                       end == "normal" || end == "transient" || end == "brief alarm" ? QVector<int>({0}) :
+                                        QVector<int>());
+      if (end == "transient") QCOMPARE(e.state(n).unack, 0); // Still suppressed.
+    }
+  }
+  void maskReleasedDuringRecoveryFilter() {
+    // A filtered channel still shows ERROR for a while after its PV returns to
+    // normal. Releasing its mask then must not announce the finished outage.
+    for (bool global : {false, true}) for (const QString mask : {"D", "DA", "A", "DL"}) {
+      auto d = parseConfig("GROUP NULL root\n$SEVRCOMMAND UP_ANY group-up\nCHANNEL root pv\n"
+                           "$ALARMCOUNTFILTER 1 5\n$SEVRCOMMAND UP_ANY channel-up\n");
+      FakePv pv; Engine e(d, {global}, &pv);
+      qint64 clock = 1000;
+      e.now = e.monotonicNow = [&] { return clock; };
+      e.start(); auto n = d.channels()[0];
+      e.event(n, {0, 0, 0, 1, "0"});
+      e.setMask(d.root.get(), Mask::parse(mask), true);
+      e.event(n, {ALARM_NSTATUS, 4, 0, -1, "0"});
+      clock += 6000; e.tick();
+      e.event(n, {0, 0, 0, 1, "1"});
+      QCOMPARE(e.state(n).severity, 4); QCOMPARE(e.state(n).observedSeverity, 0);
+      QStringList commands, logged;
+      e.command = [&](QString command) { commands << command; };
+      e.alarmLog = [&](Node*, const State& s, qint64) {
+        logged << QString("%1 %2").arg(s.severity).arg(s.value);
+      };
+      e.resetMask(d.root.get(), true);
+      QCOMPARE(e.state(n).unack, 0); QVERIFY(!e.audible());
+      // NoAck alone never hid the ERROR, so the filter still decides when it ends.
+      QCOMPARE(e.state(n).severity, mask == "A" ? 4 : 0);
+      const QStringList recovery = mask == "DL" ? QStringList() : QStringList({"0 1"});
+      QCOMPARE(logged, mask == "A" ? QStringList() : recovery);
+      clock += 6000; e.tick();
+      QCOMPARE(e.state(n).severity, 0); QCOMPARE(e.state(n).unack, 0);
+      QCOMPARE(logged, recovery); QCOMPARE(commands, QStringList());
+      QCOMPARE(e.state(d.root.get()).counts[4], 0);
+      // A new alarm waits for the whole filter time.
+      e.event(n, {3, 2, 2, 1, "95"});
+      clock += 4999; e.tick(); QCOMPARE(e.state(n).severity, 0);
+      clock += 1; e.tick(); QCOMPARE(e.state(n).severity, 2); QCOMPARE(e.state(n).unack, 2);
+      QCOMPARE(logged, recovery + QStringList({"2 95"}));
+    }
+  }
+  void maskReleasedBeforeFirstEvent() {
+    // Startup forces can mask and release a channel before it connects. Its
+    // initial ERROR is a placeholder until data or the connection timeout.
+    for (bool connects : {true, false}) {
+      auto d = parseConfig("GROUP NULL root\n$SEVRCOMMAND UP_ANY group-up\nCHANNEL root pv\n"
+                           "$SEVRCOMMAND UP_ANY channel-up\n");
+      FakePv pv; Engine e(d, {}, &pv);
+      QStringList commands; QVector<int> logged;
+      e.command = [&](QString command) { commands << command; };
+      e.alarmLog = [&](Node*, const State& s, qint64) { logged << s.severity; };
+      e.start(); auto n = d.channels()[0];
+      e.setMask(d.root.get(), Mask::parse("D"), true);
+      e.resetMask(d.root.get(), true);
+      QCOMPARE(commands, QStringList()); QCOMPARE(logged, QVector<int>()); QVERIFY(!e.audible());
+      e.event(n, connects ? Event{0, 0, 0, 1, "1"} : Event{ALARM_NSTATUS, 4, 0, -1, "0"});
+      QCOMPARE(logged, connects ? QVector<int>() : QVector<int>({4}));
+      QCOMPARE(commands, connects ? QStringList() : QStringList({"channel-up", "group-up"}));
+      QCOMPARE(e.audible(), !connects);
+    }
   }
   void enableWhileCancelled() {
     auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n");

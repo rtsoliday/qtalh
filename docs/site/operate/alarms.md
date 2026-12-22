@@ -14,7 +14,7 @@ Start QtALH with your configuration and the main window visible:
 bin/Linux-x86_64/qtalh -mainwindow /path/to/facility.alhConfig
 ```
 
-The compact facility window remains available. Its indication summarizes the facility; clicking the facility button opens the main window. Closing the main window hides it while monitoring continues. Close the compact window or choose File Exit/Close and confirm to stop the runtime.
+The compact facility window remains available. Its indication summarizes the facility; clicking the facility button opens the main window. It comes to the front with every alarm beep. Closing the main window hides it while monitoring continues. Close the compact window or choose File Exit/Close and confirm to stop the runtime.
 
 For the classic Motif look, add `-style motif`. See [Appearance & font size](/operate/appearance) for screenshots and font shortcuts.
 
@@ -69,8 +69,8 @@ Group indications summarize their eligible descendant channels. Cancelled and di
 | NO_ALARM | The monitored record is currently normal. |
 | MINOR / yellow | Minor alarm severity. |
 | MAJOR / red | Major alarm severity. |
-| INVALID / white | Invalid record severity. |
-| ERROR / white | QtALH has a connection/access error, its Channel Access alarm read failed (`READ` status), or it is waiting for an initial usable event. |
+| INVALID / white with a dark frame | Invalid record severity. |
+| ERROR / white with a dark frame | QtALH has a connection/access error, its Channel Access alarm read failed (`READ` status), or it is waiting for an initial usable event. |
 
 An alarm can be **currently normal and still unacknowledged** after a transient. Inspect both the current state and acknowledgement indication; [Alarm lifecycle](/understand/alarm-lifecycle) explains how they differ.
 
@@ -98,8 +98,8 @@ In global mode, a group acknowledgement also acknowledges Disabled and NoAck cha
 
 These previews work in both the modern and Motif appearances. Related processes
 run configured commands on your host; their syntax depends on the operating
-system. A leading `medm` executable is replaced with `qtedm` from `PATH`, keeping
-its arguments. The P tooltip shows this effective command, while the saved
+system. `medm`, at the start or after `;`, `&` or `|`, is replaced with `qtedm`
+from `PATH`, keeping its arguments. The P tooltip shows this effective command, while the saved
 configuration retains the original text.
 
 Continue with [silence and filters](/operate/silence-filters) or [historical logs](/operate/logs).

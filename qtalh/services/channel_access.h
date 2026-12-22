@@ -22,9 +22,11 @@ public:
   void text(const QString&, std::function<void(QString)>) override;
   void number(const QString&, std::function<void(double)>, const void* owner = nullptr) override;
   void cancelNumbers(const void*) override;
+  bool hasNumber(const QString&, const void* owner = nullptr) const override;
   void prepare(const QString&) override;
   bool canWrite(const QString&) const override;
   bool put(const QString&, double, WriteKind = WriteKind::Value) override;
+  bool updatePending(const QString&, const void* owner = nullptr) const override;
   void cancel(const QString&, const void* owner = nullptr) override;
   void clear() override;
   void poll();
@@ -64,9 +66,12 @@ private:
     std::function<void(QString)> text;
     bool cancelled = false, prepared = false;
     bool recheckAccess = false;
+    // Nonzero until the first connection attempt succeeds or is reported.
     qint64 connectionDeadline = 0;
     Event last;
     bool haveLast = false;
+    // No event has arrived since the last connection, access or monitor change.
+    bool awaitingUpdate = true;
   };
   EngineOptions options;
   std::vector<std::unique_ptr<Channel>> channels;
@@ -84,6 +89,10 @@ private:
   // poll() scans channels only for pending access rechecks or connection deadlines.
   bool recheckPending = false;
   qint64 nextDeadline = 0;
+  // As ALH does at startup, report missing PVs only after no other PV has
+  // connected for a second. A large configuration, a slow network or lost
+  // searches can take many seconds to connect without anything being wrong.
+  qint64 connectionQuietUntil = 0;
   void noteDeadline(const Channel*);
   void forget(Channel*);
   Channel* add(const QString&);

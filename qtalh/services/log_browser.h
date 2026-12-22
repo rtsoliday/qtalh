@@ -37,6 +37,9 @@ struct LiveLogCursor {
   QByteArray identity, anchor, checkpoint, partial;
   // Only a checkpoint matched against the full log can anchor ring deltas.
   quint64 validatedSequence = 0;
+  // Consecutive full reads during which the log changed. Carry this from a
+  // result with retry set into the next call.
+  int attempts = 0;
 };
 struct LiveLogUpdate {
   LiveLogCursor cursor;

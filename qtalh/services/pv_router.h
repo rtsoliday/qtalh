@@ -13,9 +13,11 @@ public:
   void text(const QString&, std::function<void(QString)>) override;
   void number(const QString&, std::function<void(double)>, const void* owner = nullptr) override;
   void cancelNumbers(const void*) override;
+  bool hasNumber(const QString&, const void* owner = nullptr) const override;
   void prepare(const QString&) override;
   bool canWrite(const QString&) const override;
   bool put(const QString&, double, WriteKind = WriteKind::Value) override;
+  bool updatePending(const QString&, const void* owner = nullptr) const override;
   void cancel(const QString&, const void* owner = nullptr) override;
   void clear() override;
   // Reads both protocols; done receives the merged result once.

@@ -75,6 +75,9 @@ void Window::showLiveLog(bool alarm) {
     QStringList rows;
     int bytes = 0;
     QPointer<LiveLogJob> running;
+    QElapsedTimer started, finished;
+    qint64 readTime = 0;
+    int followed = -1; // The scroll position left at the end, until the user moves it.
   };
   auto state = std::make_shared<ViewState>();
   auto destination = [this, alarm] { return alarm ? logging->alarmPath() : logging->opmodPath(); };
@@ -85,7 +88,9 @@ void Window::showLiveLog(bool alarm) {
       text->clear(); filename->setText("File: " + path); status->setText("Loading… " + limit);
       if (state->running) state->running->requestInterruption();
     }
-    if (state->running) return;
+    // A busy ring is read whole each time. Rest in proportion to that work.
+    if (state->running || (state->finished.isValid() && state->finished.elapsed() < 4 * state->readTime)) return;
+    state->started.start();
     auto job = new LiveLogJob(state->cursor, path); state->running = job;
     // Closing a viewer cancels the read without waiting on filesystem I/O in
     // the alarm thread. The worker owns its lifetime until it finishes.
@@ -93,13 +98,18 @@ void Window::showLiveLog(bool alarm) {
     connect(job, &QThread::finished, job, &QObject::deleteLater);
     connect(job, &QThread::finished, dialog, [=] {
       state->running = nullptr;
+      state->readTime = state->started.elapsed();
+      state->finished.start();
       const auto& result = job->result;
-      if (path != destination() || path != state->path || result.retry) return;
+      if (path != destination() || path != state->path) { state->readTime = 0; return; }
+      if (result.retry) { state->cursor.attempts = result.cursor.attempts; return; }
       if (!result.error.isEmpty()) { status->setText(result.error + "\n" + limit); return; }
       state->cursor = result.cursor;
       auto scroll = text->verticalScrollBar();
       const int position = scroll->value();
-      const bool bottom = position == scroll->maximum();
+      // The end moves when the horizontal scroll bar appears or the window is
+      // resized. That is not the user scrolling back.
+      const bool bottom = position == scroll->maximum() || position == state->followed;
       if (result.reset) { state->rows.clear(); state->bytes = 0; }
       for (const auto& line : result.lines) {
         state->rows << line; state->bytes += line.toUtf8().size() + 1;
@@ -111,6 +121,7 @@ void Window::showLiveLog(bool alarm) {
       if (result.reset || removed) text->setPlainText(state->rows.join('\n'));
       else if (!result.lines.isEmpty()) text->appendPlainText(result.lines.join('\n'));
       scroll->setValue(bottom ? scroll->maximum() : qMax(0, position - removed));
+      state->followed = bottom ? scroll->value() : -1;
       status->setText((result.limited ? QString("Older records omitted. ") : QString()) + limit);
     });
     job->start();

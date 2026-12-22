@@ -6,13 +6,13 @@
 #include "services/options.h"
 #include "services/process_limits.h"
 #include "services/notifications.h"
+#include "services/alarm_sound.h"
 #include "services/analytics.h"
 #include <QAbstractItemModel>
 #include <QCheckBox>
 #include <QDialog>
 #include <QLabel>
 #include <QMainWindow>
-#include <QMediaPlayer>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -143,7 +143,7 @@ private:
   int statusTicks = 0;
   OpenFileMonitor openFileMonitor;
   int silenceMinutes = 30;
-  QMediaPlayer* sound = nullptr;
+  AlarmSound* sound = nullptr;
   Node *selection = nullptr, *selectedGroup = nullptr;
   QStringList undo, redo;
   void rememberEdit(QStringList&, QString);
@@ -210,6 +210,7 @@ private:
   void setupEngine();
   void scheduleHeartbeat();
   void buildUi();
+  void titleRuntime();
   void menus();
   void refresh();
   void refreshStatus();
@@ -218,6 +219,11 @@ private:
   void click(const QModelIndex&, AlarmModel*);
   void select(Node*);
   void error(const QString&);
+  // Errors since the open message box appeared, shown in its details.
+  QStringList laterErrors;
+  int laterErrorCount = 0;
+  bool laterErrorsPending = false;
+  void showLaterErrors();
   void showMessage(const QString&);
   void showLoadWarnings();
   void open(bool insert = false);
@@ -239,6 +245,8 @@ private:
   void clearNode();
   Document withoutSelection() const;
   void exitApplication();
+  // False if the operator cancels, or unsaved editor changes cannot be saved.
+  bool saveChanges();
   QModelIndex treeIndex(Node*) const;
   // Select a node as replace() and addNode() leave it: highlighted in the tree
   // or in its group's contents.

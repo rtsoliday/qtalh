@@ -20,4 +20,6 @@ void findBar(QVBoxLayout*, QPlainTextEdit*, int classicSpacing = 5);
 QString selectedMask(const QVector<QCheckBox*>&);
 QString chooseFile(QWidget*, const QString& title, const QString& initial,
                    const QString& filters, bool save = false);
+// Reports why the program is about to exit, and that no alarms are monitored.
+void showStartupError(const QString& reason, bool editor = false);
 } // namespace alh

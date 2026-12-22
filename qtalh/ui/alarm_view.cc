@@ -93,9 +93,14 @@ void MotifButton::paintEvent(QPaintEvent* event) {
     QColor fill = background.isValid() ? background : colors.color(QPalette::Button);
     if (isDown()) fill = fill.darker(112);
     else if (underMouse()) fill = background.isValid() ? fill.lighter(106) : blend(fill, colors.color(QPalette::Highlight), 0.08);
-    const QColor outline = background.isValid() ? background.darker(125)
+    // White INVALID and ERROR tiles need a heavy frame on a white window.
+    const bool faint = background.isValid() &&
+        qAbs(background.lightnessF() - colors.color(QPalette::Window).lightnessF()) < 0.1;
+    const QColor outline = faint ? colors.color(QPalette::WindowText)
+                         : background.isValid() ? background.darker(125)
                                                 : blend(colors.color(QPalette::Button), colors.color(QPalette::ButtonText), 0.28);
     roundedChip(&painter, rect().adjusted(1, 1, -1, -1), fill, outline, 6);
+    if (faint) roundedChip(&painter, rect().adjusted(2, 2, -2, -2), QColor(), outline, 5);
     if (hasFocus())
       roundedChip(&painter, rect().adjusted(2, 2, -2, -2), QColor(), colors.color(QPalette::Highlight), 5);
     auto bold = font();
@@ -821,8 +826,15 @@ void AlarmView::drawStyledRow(QPainter* painter, const QStyleOptionViewItem& opt
     case 0: case 1: {
       // Acknowledgement and severity chips carry ALH's letters and colors.
       const bool alarm = color.isValid() && !value.trimmed().isEmpty();
-      if (alarm) drawChip(painter, rect, down && column == 0 ? color.darker(112) : color, color.darker(125));
-      else if (column == 0) drawChip(painter, rect, down ? pressFill : hot ? hoverFill : QColor(), outline);
+      // ALH shows INVALID and ERROR in white. On its gray pane they stand out;
+      // on a white one, give them a heavy frame so they are not taken for the
+      // empty chips of healthy channels.
+      const bool faint = alarm && qAbs(color.lightnessF() - base.lightnessF()) < 0.1;
+      if (alarm) {
+        drawChip(painter, rect, down && column == 0 ? color.darker(112) : color,
+                 faint ? text : color.darker(125));
+        if (faint) drawChip(painter, rect.adjusted(1, 1, -1, -1), QColor(), text);
+      } else if (column == 0) drawChip(painter, rect, down ? pressFill : hot ? hoverFill : QColor(), outline);
       if (alarm) {
         font.setBold(true);
         painter->setPen(contrastingText(color));

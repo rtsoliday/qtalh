@@ -21,9 +21,23 @@ struct PvService {
   virtual void number(const QString&, std::function<void(double)> callback,
                       const void* owner = nullptr) = 0;
   virtual void cancelNumbers(const void*) = 0;
+  // number() reports an unavailable PV as NaN, which can also be the PV's own
+  // value. True, during that callback too, while the PV is readable and has
+  // delivered a value to this owner.
+  virtual bool hasNumber(const QString&, const void* owner = nullptr) const {
+    Q_UNUSED(owner);
+    return false;
+  }
   virtual void prepare(const QString&) = 0;
   virtual bool canWrite(const QString&) const = 0;
   virtual bool put(const QString&, double, WriteKind = WriteKind::Value) = 0;
+  // True while this owner's monitor is certain to deliver another event soon:
+  // the PV is still in its first connection attempt, or has (re)connected and
+  // its current alarm has not arrived. False once disconnected or up to date.
+  virtual bool updatePending(const QString&, const void* owner = nullptr) const {
+    Q_UNUSED(owner);
+    return false;
+  }
   virtual void cancel(const QString&, const void* owner = nullptr) = 0;
   virtual void clear() = 0;
 };
@@ -68,7 +82,11 @@ struct State {
   bool severitySubmitted = false;
   // Cancel and filtered monitoring failures invalidate observation coverage.
   bool awaitingObservation = true;
+  // The alarm log shows this channel in ERROR. Releasing a mask can drop that
+  // ERROR (see applyMask); the next event then logs the recovery, even NO_ALARM.
+  bool errorLogged = false;
   // Deadlines/edges use monotonic time; filterStarted is the event wall timestamp.
+  // Edges are kept as the start of their wall-clock second (see event()).
   qint64 noAckUntil = 0, filterUntil = 0, filterStarted = 0;
   // Display only: wall time of the channel's latest severity or status change.
   qint64 changedAt = 0;
@@ -165,7 +183,8 @@ public:
   void modifyMask(Node*, int bit, int choice);
   void noAck(Node*, bool enabled);
   void cancelNoAckTimer(Node*);
-  void forceValue(Node*, double);
+  // received: a NaN is the PV's own value rather than a lost connection.
+  void forceValue(Node*, double, bool received = false);
   void setForceDisabled(Node*, bool);
   // Nodes whose Force PV is disabled through configureForce/setForceDisabled.
   int disabledForces() const { return forceDisabledCount; }

@@ -258,6 +258,7 @@ LiveLogUpdate readLiveLog(const LiveLogCursor& previous, const QString& path,
     cursor = LiveLogCursor();
     cursor.path = path;
     cursor.identity = identity;
+    cursor.attempts = previous.path == path ? previous.attempts : 0;
   }
   const auto size = file.size();
   const auto modified = QFileInfo(file).lastModified();
@@ -283,7 +284,37 @@ LiveLogUpdate readLiveLog(const LiveLogCursor& previous, const QString& path,
   LogTail tail;
   const auto previousSequence = cursor.validatedSequence;
   cursor.validatedSequence = 0;
-  if (result.reset) {
+  // Without a checkpoint, a log whose first record is older than its last is
+  // only appended to: its latest records are at the end. Read just those, up to
+  // the size found above, so that a busy or large log also loads.
+  auto readEnd = [&] {
+    if (position.sequence || !file.seek(0)) return false;
+    const auto first = logTimestamp(QString::fromLocal8Bit(read(qMin(size, qint64(128)))));
+    if (!first.isValid()) return false;
+    // Complete records after `start`, followed by any partial one.
+    auto rowsFrom = [&](qint64 start) {
+      file.seek(start);
+      auto data = read(size - start);
+      if (start > 0) data.remove(0, data.indexOf('\n') + 1);
+      return data.split('\n');
+    };
+    auto rows = rowsFrom(qMax(qint64(0), size - 16 * 1024));
+    QDateTime last;
+    for (int i = rows.size() - 1; i-- > 0 && !last.isValid();)
+      last = logTimestamp(QString::fromLocal8Bit(rows[i]));
+    if (!last.isValid() || first >= last) return false;
+    const auto start = qMax(qint64(0), size - LiveLogMaximumBytes);
+    rows = rowsFrom(start);
+    const auto partial = rows.takeLast();
+    for (const auto& row : rows) tail.add(row + '\n');
+    tail.limited |= start > 0;
+    cursor.partial = partial;
+    cursor.offset = file.pos();
+    return true;
+  };
+  if (result.reset && readEnd()) {
+    cursor.attempts = 0;
+  } else if (result.reset) {
     const LogPosition positions[] = {logPosition(checkpoint.left(96)), logPosition(checkpoint.mid(96))};
     // Retain bounded tails for each possible cursor while hashing the file once.
     LogTail beforeSlots[2], afterSlots[2];
@@ -318,8 +349,11 @@ LiveLogUpdate readLiveLog(const LiveLogCursor& previous, const QString& path,
     }
     if (logCheckpoint(path) != checkpoint || QFileInfo(path).size() != size ||
         QFileInfo(path).lastModified() != modified) {
-      result.retry = true; return result; // writer changed the snapshot while it was read
-    }
+      // The writer changed the snapshot while it was read. If that keeps
+      // happening, show the records in time order rather than nothing.
+      if (++cursor.attempts <= 3) { result.retry = true; return result; }
+      complete = false;
+    } else cursor.attempts = 0;
     int selected = -1;
     for (int i = 0; i < 2; ++i)
       if (complete && positions[i].sequence && count == positions[i].count &&

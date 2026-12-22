@@ -25,10 +25,8 @@
 #include <QtEndian>
 #include <atomic>
 #include <clocale>
+#include <cstdio>
 #include <cmath>
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-#include <QAudioOutput>
-#endif
 using namespace alh;
 // Screenshot prefix: classic (motif), modern (default) or the selected Qt style.
 static QString artifactStyle() {
@@ -56,6 +54,14 @@ public:
 protected:
   void systemBeep() override { ++bells; }
 };
+static AlarmSound* alarmSound(Window* w) {
+  return static_cast<AlarmSound*>(w->findChild<QObject*>("alarmSound"));
+}
+static QAction* actionNamed(Window* w, const QString& name) {
+  for (auto action : w->findChildren<QAction*>())
+    if (QString(action->text()).remove('&') == name) return action;
+  return nullptr;
+}
 // Answers the next file chooser in either appearance with this path.
 static void selectFileLater(const QString& path) {
   QTimer::singleShot(0, [path] {
@@ -86,25 +92,6 @@ static QDialog* configurationViewer(Window* w) {
     if (dialog->windowTitle() == "Configuration File") return dialog;
   return nullptr;
 }
-#ifdef Q_OS_MACOS
-// AVFoundation needs Cocoa's event dispatcher for both playback and errors.
-static void nativeMediaCase(const QString& name) {
-  QProcess child;
-  auto environment = QProcessEnvironment::systemEnvironment();
-  environment.insert("QT_QPA_PLATFORM", "cocoa");
-  child.setProcessEnvironment(environment);
-  child.start(QCoreApplication::applicationFilePath(), {name});
-  QVERIFY(child.waitForStarted());
-  if (!child.waitForFinished(45000)) {
-    child.kill();
-    child.waitForFinished();
-    QFAIL("Native macOS alarm audio test timed out");
-  }
-  const auto output = child.readAllStandardOutput() + child.readAllStandardError();
-  QVERIFY2(child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
-           output.constData());
-}
-#endif
 class UiTests : public QObject {
   Q_OBJECT
   QTemporaryDir notificationConfig;
@@ -558,6 +545,182 @@ private slots:
     for (auto label : w->findChildren<QLabel*>()) visibleMessage |= label->text() == message;
     QVERIFY(visibleMessage);
     QVERIFY(w->findChildren<QMessageBox*>().isEmpty()); // -noerrorpopup still audits.
+  }
+  void errorPopupDoesNotBlockOperators() {
+    // Error messages appear on their own when an IOC goes down. Operators must
+    // still be able to open the window, acknowledge and silence.
+    auto o = options(false); o.noErrorPopup = false; o.mainWindow = false;
+    auto w = std::make_unique<Window>(sample(), o, false);
+    w->showInitial();
+    QWidget* button = nullptr;
+    for (auto widget : QApplication::topLevelWidgets())
+      if (widget->objectName() == "runtimeWindow" && widget->isVisible())
+        button = widget->findChild<QWidget*>("runtimeAlarm");
+    QVERIFY(button);
+    QTest::ignoreMessage(QtWarningMsg, "QtALH: first outage");
+    w->alarmEngine().error("first outage");
+    QPointer<QMessageBox> popup = w->findChild<QMessageBox*>();
+    QVERIFY(popup && popup->isVisible());
+    QVERIFY(!popup->isModal()); QVERIFY(!qApp->activeModalWidget());
+    QVERIFY(!w->isVisible());
+    QTest::mouseClick(button, Qt::LeftButton);
+    QVERIFY(w->isVisible()); QVERIFY(popup && popup->isVisible());
+    // A later error joins the open message and brings it forward.
+    struct Raised : QObject {
+      int count = 0;
+      bool eventFilter(QObject*, QEvent* event) override {
+        count += event->type() == QEvent::ZOrderChange;
+        return false;
+      }
+    } raised;
+    popup->installEventFilter(&raised);
+    QTest::ignoreMessage(QtWarningMsg, "QtALH: second outage");
+    w->alarmEngine().error("second outage");
+    QCOMPARE(w->findChildren<QMessageBox*>().size(), 1);
+    QTRY_VERIFY(popup->detailedText().contains("second outage"));
+    QTRY_COMPARE(raised.count, 1);
+    popup->close();
+    QTRY_VERIFY(!popup);
+    // Over a dialog that already blocks the program, the message must accept input.
+    QDialog blocking(w.get()); blocking.setModal(true); blocking.show();
+    QTest::ignoreMessage(QtWarningMsg, "QtALH: during a dialog");
+    w->alarmEngine().error("during a dialog");
+    popup = w->findChild<QMessageBox*>(); QVERIFY(popup);
+    QVERIFY(popup->isModal());
+    popup->button(QMessageBox::Ok)->click();
+    QTRY_VERIFY(!popup);
+    QVERIFY(blocking.isVisible());
+  }
+  void errorFloodIsBounded() {
+    // Thousands of force PVs report their disconnection at once.
+    auto o = options(false); o.noErrorPopup = false;
+    auto w = std::make_unique<Window>(sample(), o, false);
+    w->show();
+    const int count = 2500;
+    for (int i = 0; i < count; ++i)
+      QTest::ignoreMessage(QtWarningMsg, qPrintable(QString("QtALH: Force PV disconnected: test:%1").arg(i)));
+    QElapsedTimer time; time.start();
+    for (int i = 0; i < count; ++i) w->alarmEngine().error(QString("Force PV disconnected: test:%1").arg(i));
+    auto popup = w->findChild<QMessageBox*>(); QVERIFY(popup);
+    QTRY_VERIFY(popup->detailedText().contains("test:2499"));
+    QVERIFY2(time.elapsed() < 1000, qPrintable(QString::number(time.elapsed())));
+    const auto details = popup->detailedText();
+    QVERIFY(details.startsWith("2399 earlier messages are not shown here"));
+    QCOMPARE(details.count('\n'), 100);
+    QVERIFY(!details.contains("test:2399\n")); QVERIFY(details.contains("test:2400\n"));
+    popup->close();
+  }
+  void windowTitlesNameTheSystem() {
+    // Several alarm handlers can be minimized at once; ALH's icons are labelled.
+    auto title = [&](const QString& config, bool compact) {
+      auto w = std::make_unique<Window>(parseConfig(config), options(false), false);
+      if (!compact) return w->windowTitle();
+      for (auto widget : QApplication::topLevelWidgets())
+        if (widget->objectName() == "runtimeWindow") return widget->windowTitle();
+      return QString();
+    };
+    QCOMPARE(title("GROUP NULL SR_Vacuum\n", true), QString("SR_Vacuum - Alarm Handler"));
+    QCOMPARE(title("GROUP NULL SR_Vacuum\n$ALIAS Ring Vacuum\n", true), QString("Ring Vacuum - Alarm Handler"));
+    QCOMPARE(title("GROUP NULL SR_Vacuum\n", false), QString("Alarm Handler: SR_Vacuum"));
+  }
+  void menuCloseKeepsMonitoring() {
+    // ALH's File → Close hides the main window; with -mainwindow it exits.
+    for (bool mainWindow : {false, true}) {
+      auto o = options(false); o.mainWindow = mainWindow;
+      auto w = std::make_unique<Window>(sample(), o, false);
+      w->setAttribute(Qt::WA_DeleteOnClose, false);
+      w->showInitial(); w->show();
+      actionNamed(w.get(), "Close")->trigger();
+      QCOMPARE(bool(w->findChild<QMessageBox*>("exitConfirmation")), mainWindow);
+      QCOMPARE(w->isVisible(), mainWindow);
+      QWidget* runtime = nullptr;
+      for (auto widget : QApplication::topLevelWidgets())
+        if (widget->objectName() == "runtimeWindow") runtime = widget;
+      QVERIFY(runtime); QVERIFY(runtime->isVisible());
+      if (mainWindow) continue;
+      QTest::mouseClick(runtime->findChild<QWidget*>("runtimeAlarm"), Qt::LeftButton);
+      QVERIFY(w->isVisible()); // It opens again.
+    }
+  }
+  void compactWindowIsRaisedWithEveryBeep() {
+    // As in ALH, so alarms are seen over other programs' windows.
+    auto o = options(false); o.silent = false; o.mainWindow = false;
+    auto w = std::make_unique<BellTestWindow>(
+        parseConfig("GROUP NULL root\nCHANNEL root pv\n"), o, false);
+    w->showInitial();
+    QWidget* compact = nullptr;
+    for (auto widget : QApplication::topLevelWidgets())
+      if (widget->objectName() == "runtimeWindow" && widget->isVisible()) compact = widget;
+    QVERIFY(compact);
+    auto timer = w->findChild<QTimer*>("alarmBeepTimer"); QVERIFY(timer);
+    timer->stop();
+    struct Raised : QObject {
+      int count = 0;
+      bool eventFilter(QObject*, QEvent* event) override {
+        count += event->type() == QEvent::ZOrderChange;
+        return false;
+      }
+    } raised;
+    compact->installEventFilter(&raised);
+    auto tick = [&] { QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection)); };
+    auto& engine = w->alarmEngine(); auto n = w->document().channels()[0];
+    tick(); QCOMPARE(raised.count, 0); QCOMPARE(w->bells, 0);
+    engine.event(n, {3, 2, 2, 1, "alarm"});
+    tick(); tick(); QCOMPARE(raised.count, 2); QCOMPARE(w->bells, 2);
+    engine.setSilenceCurrent(true); tick(); QCOMPARE(raised.count, 2);
+    engine.setSilenceCurrent(false);
+    QMenu menu; menu.addAction("open"); menu.popup(QPoint(0, 0));
+    QVERIFY(qApp->activePopupWidget());
+    tick(); QCOMPARE(raised.count, 2); QCOMPARE(w->bells, 3); // Never over an open menu.
+    menu.close();
+    engine.acknowledge(n); tick(); QCOMPARE(raised.count, 2); QCOMPARE(w->bells, 3);
+  }
+  void startupErrorIsShown() {
+    // A desktop launcher discards stderr, so the reason needs a window.
+    for (bool editor : {false, true}) {
+      QString text;
+      QTimer::singleShot(0, [&] {
+        auto box = qobject_cast<QMessageBox*>(qApp->activeModalWidget());
+        QVERIFY(box);
+        text = box->text();
+        QCOMPARE(box->textFormat(), Qt::PlainText);
+        box->button(QMessageBox::Close)->click();
+      });
+      showStartupError("test.alhConfig: line 3: <b>bad</b>", editor);
+      QVERIFY(text.contains("test.alhConfig: line 3: <b>bad</b>"));
+      QVERIFY(text.contains(editor ? "Alarm Configuration Tool did not start" : "Alarm Handler did not start"));
+      QCOMPARE(text.contains("No alarms are being monitored"), !editor);
+    }
+  }
+  void startupErrorCommandLine() {
+    // Without a visible display nobody could close a message box: every startup
+    // failure must still print its reason and exit.
+    const auto executable = QDir(QCoreApplication::applicationDirPath()).filePath("qtalh");
+    QTemporaryDir dir;
+    const auto path = dir.filePath("bad.alhConfig");
+    QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("GROUP NULL root\nCHANEL root pv\n"); file.close();
+    struct Case { QStringList args; QByteArray reason; };
+    const QVector<Case> cases = {
+        {{"-platform", "offscreen", path}, "Line 2: Unknown statement"},
+        {{"-c", "-platform", "offscreen", path}, "Line 2: Unknown statement"},
+        {{"-xrm", "*background: white", path}, "Unsupported option: -xrm"},
+        {{"--validate", "-xrm", "*background: white", path}, "Unsupported option: -xrm"},
+        {{"--validate", path}, "Line 2: Unknown statement"}};
+    for (bool display : {false, true}) for (const auto& test : cases) {
+      QProcess process;
+      auto env = QProcessEnvironment::systemEnvironment();
+      env.remove("DISPLAY"); env.remove("WAYLAND_DISPLAY");
+      if (display) env.insert("DISPLAY", ":qtalh-test"); // Never opened: offscreen or no GUI.
+      env.insert("QT_QPA_PLATFORM", "offscreen");
+      process.setProcessEnvironment(env);
+      process.start(executable, test.args);
+      QVERIFY(process.waitForFinished(15000));
+      QCOMPARE(process.exitStatus(), QProcess::NormalExit); QCOMPARE(process.exitCode(), 1);
+      const auto output = process.readAllStandardError();
+      QVERIFY2(output.contains(test.reason), output.constData());
+      QCOMPARE(output.count(test.reason), 1);
+    }
   }
   void runtimeErrorAuditFailureDoesNotRecurse() {
 #ifdef Q_OS_LINUX
@@ -1227,7 +1390,7 @@ private slots:
       QCOMPARE(records().count("Setup---Exit"), noLog ? 0 : 1);
     }
     if (noLog) QVERIFY(!QFile::exists(o.opmodFile));
-    else QVERIFY(records().contains("Facility: :  Setup Config File"));
+    else QVERIFY(records().contains("Facility: : Setup Config File"));
   }
   void editorRootTitleFollowsUndo() {
     QTemporaryDir dir; auto o = options(true); o.noLog = false;
@@ -1310,7 +1473,7 @@ private slots:
 #endif
     QFile file(o.opmodFile); QVERIFY(file.open(QIODevice::ReadOnly)); const auto text = file.readAll();
     QCOMPARE(text.count("Setup Config File : " + o.config.toLocal8Bit()), invalid ? 1 : 2);
-    QVERIFY(text.contains(expectedLabel.toLocal8Bit() + ": :  Setup Config File : " + o.config.toLocal8Bit()));
+    QVERIFY(text.contains(expectedLabel.toLocal8Bit() + ": : Setup Config File : " + o.config.toLocal8Bit()));
     QVERIFY(text.contains("Operator Facility: pv:  Change Mask --A--"));
     QVERIFY(text.contains(expectedLabel.toLocal8Bit() + ": pv:  Change Mask --A--"));
     QFile alarms(o.alarmFile); QVERIFY(alarms.open(QIODevice::ReadOnly));
@@ -1367,7 +1530,8 @@ private slots:
     QVERIFY(initial.error.isEmpty()); QVERIFY(initial.reset && initial.limited);
     QCOMPARE(initial.lines.size(), LiveLogMaximumRecords);
     // Initial legacy recovery must examine every slot before retaining its tail.
-    QCOMPARE(initial.bytesRead, QFileInfo(path).size() + 128);
+    QVERIFY(initial.bytesRead >= QFileInfo(path).size());
+    QVERIFY(initial.bytesRead <= QFileInfo(path).size() + 17 * 1024);
     auto idle = readLiveLog(initial.cursor, path); QVERIFY(idle.lines.isEmpty()); QVERIFY(idle.bytesRead <= 128);
     QVERIFY(file.open(QIODevice::Append)); file.write("new record\npartial"); file.close();
     auto added = readLiveLog(initial.cursor, path); QCOMPARE(added.lines, QStringList{"new record"});
@@ -1417,6 +1581,89 @@ private slots:
     QVERIFY(idle.lines.isEmpty()); QVERIFY(idle.bytesRead <= 128);
     int polls = 0;
     QVERIFY(readLiveLog({}, path, [&] { return ++polls > 10; }).retry);
+  }
+  void growingLiveLog() {
+    // A dated log of a busy system: large, and written to during every read.
+    QTemporaryDir dir; const auto path = dir.filePath("log");
+    QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+    const auto time = QDateTime(QDate(2026, 9, 13), QTime(0, 0));
+    int id = 0;
+    auto label = [](int number) { return QString("id=%1 ").arg(number, 6, 10, QChar('0')); };
+    auto add = [&] {
+      file.write((QLocale::c().toString(time.addSecs(id / 5), "dd-MMM-yyyy HH:mm:ss") + " : " +
+                  label(id)).toLocal8Bit() + QByteArray(400, 'x') + '\n');
+      ++id;
+    };
+    while (file.pos() < 10 * 1024 * 1024) add();
+    QVERIFY(file.flush());
+    const int initial = id;
+    auto write = [&] { add(); file.flush(); return false; };
+    auto live = readLiveLog({}, path, write);
+    QVERIFY(live.error.isEmpty()); QVERIFY(!live.retry); QVERIFY(live.reset && live.limited);
+    QVERIFY(live.bytesRead <= LiveLogMaximumBytes + 17 * 1024);
+    QVERIFY(live.lines.size() > 5000);
+    // The first record is whole, and none is missing.
+    for (int i = 0; i < live.lines.size(); ++i)
+      QVERIFY(live.lines[i].contains(label(initial - live.lines.size() + i)));
+    for (int i = 0; i < 3; ++i) {
+      const auto next = readLiveLog(live.cursor, path, write);
+      QVERIFY(!next.retry && !next.reset); QCOMPARE(next.lines.size(), 1);
+      QVERIFY(next.lines[0].contains(label(initial + i)));
+      live = next;
+    }
+  }
+  void liveLogFollowsNewRecords() {
+    // The first long record brings a horizontal scroll bar, which moves the end.
+    QTemporaryDir dir; auto o = options(false); o.noLog = false;
+    o.alarmFile = dir.filePath("alarm"); o.opmodFile = dir.filePath("ops"); o.maxRecords = 0;
+    auto w = std::make_unique<Window>(sample(), o, false); w->show();
+    QFile file(o.alarmFile); QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+    int id = 0;
+    auto add = [&](int count) {
+      for (int i = 0; i < count; ++i, ++id)
+        file.write(QString("13-Sep-2026 12:%1:%2 : record %3 %4\n").arg(id / 60 % 60, 2, 10, QChar('0'))
+                       .arg(id % 60, 2, 10, QChar('0')).arg(id).arg(QString(300, 'x')).toLatin1());
+      return file.flush();
+    };
+    QVERIFY(add(200));
+    actionNamed(w.get(), "Alarm Log File")->trigger();
+    auto text = w->findChild<QPlainTextEdit*>("liveLogText"); QVERIFY(text);
+    auto scroll = text->verticalScrollBar();
+    QTRY_VERIFY(text->toPlainText().contains("record 199 "));
+    QTRY_VERIFY(text->horizontalScrollBar()->isVisible());
+    for (int i = 0; i < 2; ++i) {
+      QVERIFY(add(50));
+      QTRY_VERIFY(text->toPlainText().contains(QString("record %1 ").arg(id - 1)));
+      QCOMPARE(scroll->value(), scroll->maximum());
+    }
+    scroll->setValue(20); // The user looks back: stay there.
+    QVERIFY(add(50));
+    QTRY_VERIFY(text->toPlainText().contains(QString("record %1 ").arg(id - 1)));
+    QCOMPARE(scroll->value(), 20);
+  }
+  void busyLiveRing() {
+    // Without a matching checkpoint, a ring must be read whole. If it changes
+    // during every read, show it in time order instead of loading forever.
+    QTemporaryDir dir; const auto path = dir.filePath("ring");
+    QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("13-Sep-2026 12:00:03 : newest\n13-Sep-2026 12:00:01 : oldest\n");
+    QVERIFY(file.flush());
+    LiveLogCursor cursor; cursor.path = path;
+    for (int attempt = 1; attempt <= 4; ++attempt) {
+      bool written = false;
+      const auto live = readLiveLog(cursor, path, [&] {
+        if (!written) { file.write("13-Sep-2026 12:00:02 : middle\n"); file.flush(); }
+        written = true;
+        return false;
+      });
+      QVERIFY(live.error.isEmpty());
+      QCOMPARE(live.retry, attempt <= 3);
+      cursor.attempts = live.cursor.attempts; // As the viewer does.
+      if (live.retry) continue;
+      QVERIFY(live.lines.first().endsWith("oldest")); QVERIFY(live.lines.last().endsWith("newest"));
+      // Once it is quiet, the next read is consistent and starts counting anew.
+      QCOMPARE(readLiveLog(cursor, path).cursor.attempts, 0);
+    }
   }
   void legacyLiveContinuations() {
     QTemporaryDir dir; const auto path = dir.filePath("ring");
@@ -1802,9 +2049,11 @@ private slots:
     // Decode audio without the desktop's output route. A remote session can
     // leave PULSE_SERVER naming a vanished socket, and GStreamer then fails
     // before decoding. Set this variable explicitly to test a real sink.
+    // It must take the clip's time, as a device does, to be seen playing.
     if (qEnvironmentVariableIsEmpty("QT_GSTREAMER_PLAYBIN_AUDIOSINK"))
-      suiteEnvironment.set("QT_GSTREAMER_PLAYBIN_AUDIOSINK", "fakesink");
+      suiteEnvironment.set("QT_GSTREAMER_PLAYBIN_AUDIOSINK", "fakesink sync=true");
 #endif
+    suiteEnvironment.set("QTALH_TEST_MUTE_SOUND", "1");
     QVERIFY(suiteRepeater.start(EPICS_TEST_BIN, port + 1));
     QCoreApplication::setApplicationName("qtalh-ui-tests-" + QString::number(QCoreApplication::applicationPid()));
     initializeAppearance(qEnvironmentVariable("QTALH_TEST_STYLE"));
@@ -3058,6 +3307,12 @@ private slots:
     QTest::newRow("command-display")
         << "$COMMAND '/legacy tools/medm' -x -macro \"P=ring\" panel.adl\n" << 5
         << "qtedm -x -macro \"P=ring\" panel.adl";
+    QTest::newRow("command-displays")
+        << "$COMMAND medm -x a.adl;medm -x b.adl & cd ../adl && /usr/local/bin/medm 'c;medm.adl' | \"medm\" d.adl\n" << 5
+        << "qtedm -x a.adl;qtedm -x b.adl & cd ../adl && qtedm 'c;medm.adl' | qtedm d.adl";
+    QTest::newRow("command-not-displays")
+        << "$COMMAND xterm -e \"medm a.adl; medm b.adl\" ; echo medm \\; medm; exec medm c.adl; medmtool\n" << 5
+        << "xterm -e \"medm a.adl; medm b.adl\" ; echo medm \\; medm; exec medm c.adl; medmtool";
     QTest::newRow("command-menu")
         << "$COMMAND !First!echo one!Second!MASTER_ONLY medm second.adl!\n" << 5
         << "First:\necho one\nSecond:\nMaster only:\nqtedm second.adl";
@@ -3141,6 +3396,7 @@ private slots:
   void exitConfirmation() {
     QFETCH(QString, entry);
     QTemporaryDir dir; auto o = options(false); o.noLog = false;
+    QVERIFY(o.mainWindow); // Otherwise Close exits nothing; see menuCloseKeepsMonitoring.
     o.alarmFile = dir.filePath("alarm"); o.opmodFile = dir.filePath("ops");
     auto records = [&] { QFile f(o.opmodFile); return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray(); };
     auto w = std::make_unique<Window>(sample(), o, false);
@@ -3330,21 +3586,18 @@ private slots:
   }
 #endif
   void failedAlarmSoundFallsBack() {
-#ifdef Q_OS_MACOS
-    if (QGuiApplication::platformName() != "cocoa") {
-      nativeMediaCase("failedAlarmSoundFallsBack");
-      return;
-    }
-#endif
     QTemporaryDir dir;
     auto o = options(false); o.silent = false;
     o.sound = dir.filePath("missing-alarm.wav");
     auto w = std::make_unique<BellTestWindow>(
         parseConfig("GROUP NULL root\nCHANNEL root pv\n"), o, false);
-    auto player = w->findChild<QMediaPlayer*>("alarmSound"); QVERIFY(player);
+    QStringList errors;
+    auto report = std::move(alarmSound(w.get())->error);
+    alarmSound(w.get())->error = [&](const QString& text) { errors << text; report(text); };
     auto timer = w->findChild<QTimer*>("alarmBeepTimer"); QVERIFY(timer);
     timer->stop(); // Drive the real alarm timer callback without making noise.
-    QTRY_VERIFY_WITH_TIMEOUT(player->error() != QMediaPlayer::NoError, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(errors.size(), 1, 10000);
+    QVERIFY2(errors[0].contains("missing-alarm.wav"), qPrintable(errors[0]));
     auto& engine = w->alarmEngine(); auto n = w->document().channels()[0];
     engine.event(n, {3, 2, 2, 1, "alarm"});
     auto tick = [&] { QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection)); };
@@ -3357,72 +3610,118 @@ private slots:
     tick(); QCOMPARE(w->bells, 2);
     engine.setSilenceUntil(0); tick(); QCOMPARE(w->bells, 3);
     engine.acknowledge(n); tick(); QCOMPARE(w->bells, 3);
+    // A file that becomes playable is used again without a restart.
+    QTRY_VERIFY(!alarmSound(w.get())->isBusy());
+    QVERIFY(QFile::copy(QFINDTESTDATA("alarm.ogg"), o.sound));
+    engine.event(n, {}); engine.event(n, {3, 2, 2, 1, "alarm"});
+    QTRY_VERIFY_WITH_TIMEOUT((alarmSound(w.get())->isBusy() || (tick(), false),
+                              alarmSound(w.get())->isPlaying()), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!alarmSound(w.get())->isBusy(), 10000);
+    const int bells = w->bells;
+    tick(); QTRY_VERIFY(alarmSound(w.get())->isPlaying());
+    QCOMPARE(w->bells, bells);
+    QCOMPARE(errors.size(), 1); // Reported once.
   }
   void oggAlarmSound() {
-#ifdef Q_OS_MACOS
-    // Native media backends need the Cocoa event loop; the offscreen plugin
-    // cannot drive playback reliably. Run just this case in a native child.
-    if (QGuiApplication::platformName() != "cocoa") {
-      nativeMediaCase("oggAlarmSound");
-      return;
-    }
-#endif
     const QString file = QFINDTESTDATA("alarm.ogg");
     QVERIFY2(!file.isEmpty(), "The bundled Ogg alarm fixture must be available");
     auto o = options(false);
     o.sound = file;
-    auto w = std::make_unique<Window>(sample(), o, false);
-    auto player = w->findChild<QMediaPlayer*>("alarmSound");
-    QVERIFY(player);
+    auto w = std::make_unique<BellTestWindow>(sample(), o, false);
+    auto sound = alarmSound(w.get());
+    QStringList errors;
+    sound->error = [&](const QString& text) { errors << text; };
     auto timer = w->findChild<QTimer*>("alarmBeepTimer"); QVERIFY(timer);
     timer->stop();
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    player->audioOutput()->setMuted(true);
-#else
-    player->setMuted(true);
-#endif
-    QTRY_VERIFY_WITH_TIMEOUT(player->mediaStatus() == QMediaPlayer::LoadedMedia ||
-                                 player->error() != QMediaPlayer::NoError,
-                             10000);
-    QVERIFY2(player->error() == QMediaPlayer::NoError, qPrintable(player->errorString()));
+    auto tick = [&] { QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection)); };
     auto& engine = w->alarmEngine();
     engine.setSilenceForever(false);
     engine.event(w->document().channels()[0], {3, 2, 2, 1, "alarm"});
     QVERIFY(engine.audible());
-    // Drive the production alarm callback, including its backend-specific
-    // restart, rather than duplicating playback logic in the test.
-    for (int repeat = 0; repeat < 2; ++repeat) {
-      QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-      QTRY_COMPARE(player->playbackState(), QMediaPlayer::PlayingState);
-#else
-      QTRY_COMPARE(player->state(), QMediaPlayer::PlayingState);
-#endif
-      QSignalSpy states(player, &QMediaPlayer::mediaStatusChanged);
-      QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
-      QCOMPARE(states.count(), 0); // An active clip must not restart.
-      QTRY_VERIFY_WITH_TIMEOUT(player->mediaStatus() == QMediaPlayer::EndOfMedia ||
-                                   player->error() != QMediaPlayer::NoError,
-                               10000);
-      QVERIFY2(player->error() == QMediaPlayer::NoError, qPrintable(player->errorString()));
-      QVERIFY(player->duration() > 0);
+    // The player may still be starting: the bell rings for that beep.
+    for (int repeat = 0; repeat < 3; ++repeat) {
+      if (repeat == 1) w->bells = 0;
+      tick();
+      QTRY_VERIFY_WITH_TIMEOUT(sound->isPlaying() || !errors.isEmpty(), 10000);
+      QVERIFY2(errors.isEmpty(), qPrintable(errors.join('\n')));
+      const auto id = sound->playerId();
+      tick(); // An active clip must not restart.
+      QTRY_VERIFY_WITH_TIMEOUT(!sound->isPlaying(), 10000);
+      QVERIFY(!sound->isBusy());
+      QCOMPARE(sound->playerId(), id);
     }
+    QCOMPARE(w->bells, 0);
     // Silence during a clip must stop the player, not just prevent its next start.
-    auto playing = [&] {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-      return player->playbackState() == QMediaPlayer::PlayingState;
-#else
-      return player->state() == QMediaPlayer::PlayingState;
-#endif
-    };
     for (bool acknowledge : {false, true}) {
       engine.setSilenceCurrent(false);
-      QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
-      QTRY_VERIFY(playing());
+      tick();
+      QTRY_VERIFY(sound->isPlaying());
       if (acknowledge) engine.acknowledge(w->document().channels()[0]);
       else engine.setSilenceCurrent(true);
-      QVERIFY(!engine.audible()); QVERIFY(!playing());
+      QVERIFY(!engine.audible()); QVERIFY(!sound->isBusy());
     }
+    // Setup → Test Beep Sound plays with no alarm, and even when silenced.
+    engine.setSilenceForever(true);
+    auto test = actionNamed(w.get(), "Test Beep Sound"); QVERIFY(test);
+    test->trigger(); QTRY_VERIFY(sound->isPlaying());
+    QCOMPARE(w->bells, 0);
+#ifndef Q_OS_WIN
+    // The player ends with the window.
+    const auto id = pid_t(sound->playerId()); QVERIFY(id > 0);
+    w.reset();
+    QCOMPARE(::kill(id, 0), -1); QCOMPARE(errno, ESRCH);
+#endif
+  }
+  void testBeepRingsBell() {
+    auto w = std::make_unique<BellTestWindow>(sample(), options(false), false); // Silenced.
+    auto test = actionNamed(w.get(), "Test Beep Sound"); QVERIFY(test);
+    test->trigger(); QCOMPARE(w->bells, 1);
+    auto editor = std::make_unique<Window>(sample(), options(true), false);
+    QVERIFY(!actionNamed(editor.get(), "Test Beep Sound"));
+  }
+  void stuckAlarmSound_data() {
+    QTest::addColumn<QByteArray>("stuck");
+    QTest::newRow("while-opening") << QByteArray("open");
+    QTest::newRow("while-playing") << QByteArray("play");
+  }
+  void stuckAlarmSound() {
+    // A sound server can accept connections and never answer. Alarms must go
+    // on, with the bell, and the file must return when the server does.
+    QFETCH(QByteArray, stuck);
+    auto o = options(false); o.silent = false; o.sound = QFINDTESTDATA("alarm.ogg");
+    qputenv("QTALH_TEST_STUCK_SOUND", stuck);
+    auto w = std::make_unique<BellTestWindow>(
+        parseConfig("GROUP NULL root\nCHANNEL root pv\n"), o, false);
+    auto sound = alarmSound(w.get());
+    QTest::qWait(300);
+    qunsetenv("QTALH_TEST_STUCK_SOUND");
+    QStringList errors;
+    sound->error = [&](const QString& text) { errors << text; };
+    sound->answerLimit = 1000;
+    auto timer = w->findChild<QTimer*>("alarmBeepTimer"); QVERIFY(timer); timer->stop();
+    auto tick = [&] {
+      QElapsedTimer time; time.start();
+      QVERIFY(QMetaObject::invokeMethod(timer, "timeout", Qt::DirectConnection));
+      QVERIFY2(time.elapsed() < 500, qPrintable(QString::number(time.elapsed())));
+    };
+    w->alarmEngine().event(w->document().channels()[0], {3, 2, 2, 1, "alarm"});
+    const auto first = sound->playerId();
+    tick(); tick(); tick();
+    QVERIFY2(w->bells >= 2, qPrintable(QString::number(w->bells)));
+    QVERIFY(!sound->isPlaying());
+    QTest::qWait(1100);
+    tick(); // Replaces the player.
+    QCOMPARE(errors.size(), 1); QVERIFY(errors[0].contains("does not respond"));
+    QVERIFY(sound->playerId() != first);
+#ifndef Q_OS_WIN
+    // Nothing is left of the first one; a helper would stay with each restart.
+    QTRY_COMPARE(::kill(-pid_t(first), 0), -1); QCOMPARE(errno, ESRCH);
+#endif
+    QTRY_VERIFY_WITH_TIMEOUT(sound->isPlaying(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!sound->isPlaying(), 10000);
+    const int bells = w->bells;
+    tick(); QTRY_VERIFY(sound->isPlaying());
+    QCOMPARE(w->bells, bells); QCOMPARE(errors.size(), 1);
   }
   void rejectAmbiguousGroupInsertion() {
     auto w = std::make_unique<Window>(parseConfig("GROUP NULL root\n"), options(true), false);
@@ -5499,6 +5798,40 @@ private slots:
                background.isValid() ? background : view->palette().color(QPalette::Base));
     }
   }
+  void whiteSeveritiesStandOut_data() {
+    QTest::addColumn<int>("severity");
+    QTest::newRow("invalid") << 3; QTest::newRow("error") << 4;
+  }
+  void whiteSeveritiesStandOut() {
+    // ALH's INVALID and ERROR are white, as is the modern list. Their boxes
+    // need a dark frame to be told from the empty box of a healthy channel.
+    if (legacyAppearance()) QSKIP("The classic pane is gray");
+    QFETCH(int, severity);
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root bad\nCHANNEL root good\n");
+    Engine engine(d);
+    engine.event(d.channels()[0], {severity == 4 ? int(ALARM_NSTATUS) : 3, severity, severity == 4 ? 0 : severity, 1, "1"});
+    engine.event(d.channels()[1], {});
+    AlarmModel model(&d, &engine, false);
+    AlarmView view(false); view.setModel(&model); view.resize(500, 120); view.show();
+    QCoreApplication::processEvents();
+    view.horizontalScrollBar()->setValue(0);
+    const auto image = view.viewport()->grab().toImage();
+    const auto ink = view.palette().color(QPalette::Text).lightnessF();
+    auto frame = [&](int row, int column) {
+      const auto rect = view.visualRect(model.index(row, column));
+      int dark = 0;
+      for (int y = 0; y < rect.height() / 2; ++y) // Down from the middle of the top edge.
+        dark += qAbs(image.pixelColor(QPoint(rect.center().x() - rect.width() / 4, rect.top() + y) *
+                                      image.devicePixelRatio()).lightnessF() - ink) < 0.25;
+      return dark;
+    };
+    for (int column : {0, 1}) {
+      QVERIFY2(frame(0, column) >= 2, qPrintable(QString::number(frame(0, column))));
+      QCOMPARE(frame(1, column), 0);
+    }
+    QVERIFY(QDir().mkpath(TEST_OUTPUT));
+    QVERIFY(image.save(QString(TEST_OUTPUT) + "/white-severity-" + QTest::currentDataTag() + ".png"));
+  }
   void matchedCurrentAndLatchedIndicatorGeometry() {
     auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n");
     Engine engine(d);
@@ -6418,7 +6751,9 @@ private slots:
     QCOMPARE(dialog->findChild<QLabel*>("detailsPath")->text(), QString("/BOOSTER/Vacuum/test:vacuum"));
     QCOMPARE(dialog->findChild<QLabel*>("detailsSeverity")->text(), QString("MAJOR"));
     QCOMPARE(dialog->findChild<QLabel*>("detailsStatus")->text(), QString("HIHI"));
-    QVERIFY(!dialog->findChild<QLabel*>("detailsChanged")->text().isEmpty());
+    auto changed = dialog->findChild<QLabel*>("detailsChanged");
+    QVERIFY(!changed->text().isEmpty());
+    QTRY_VERIFY(changed->width() >= changed->fontMetrics().horizontalAdvance(changed->text())); // On one line.
     QCOMPARE(dialog->findChild<QLabel*>("detailsBeep")->text(), QString("INVALID  (configured MINOR)"));
     QVERIFY(dialog->findChild<QLabel*>("alarmExplanation")->text().contains("HIHI limit alarm"));
     QCOMPARE(dialog->findChild<QLabel*>("alarmLimits")->text(), QString("Not available without Channel Access."));
@@ -7218,5 +7553,24 @@ private slots:
     }
   }
 };
-QTEST_MAIN(UiTests)
+int main(int argc, char** argv) {
+  // AlarmSound starts this program again as its player.
+  if (isAlarmSoundPlayer(argc, argv)) {
+    const auto stuck = qgetenv("QTALH_TEST_STUCK_SOUND");
+    if (stuck.isEmpty()) return alarmSoundPlayer(argc, argv);
+    if (stuck == "play") { std::puts("ready"); std::fflush(stdout); }
+#ifndef Q_OS_WIN
+    // Like the player, with a helper process that hangs as well.
+    setpgid(0, 0);
+    if (fork() == 0) for (;;) pause();
+#endif
+    while (std::getchar() != EOF) {}
+    return 0;
+  }
+  QApplication app(argc, argv);
+  app.setAttribute(Qt::AA_Use96Dpi, true);
+  UiTests tests;
+  QTEST_SET_MAIN_SOURCE_PATH
+  return QTest::qExec(&tests, argc, argv);
+}
 #include "test_ui.moc"

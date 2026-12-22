@@ -379,4 +379,16 @@ QString chooseFile(QWidget* parent, const QString& title, const QString& initial
   dialog.exec();
   return result;
 }
+void showStartupError(const QString& reason, bool editor) {
+  const QString program = editor ? "Alarm Configuration Tool" : "Alarm Handler";
+  QMessageBox box(QMessageBox::Critical, program + " Did Not Start", {}, QMessageBox::Close);
+  box.setObjectName("startupError");
+  box.setWindowIcon(QIcon(":/qtalh/alh.xbm"));
+  // Configuration text can appear in the reason; never interpret it as HTML.
+  box.setTextFormat(Qt::PlainText);
+  box.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+  box.setText("The " + program + " did not start." +
+              (editor ? "" : " No alarms are being monitored.") + "\n\n" + reason);
+  box.exec();
+}
 } // namespace alh

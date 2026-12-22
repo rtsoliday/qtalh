@@ -304,7 +304,11 @@ void ChannelAccess::subscribe(Channel* c) {
   // Force inputs follow numeric value changes, as in ALH. Alarm-only events
   // must not advance stateful CALCs; connection/access callbacks still mark
   // inputs unavailable and subscription recovery supplies a fresh value.
-  const long events = !c->numbers.empty() ? DBE_VALUE : DBE_VALUE | DBE_ALARM;
+  // Alarms subscribe to alarm changes only, also as in ALH: a large facility
+  // would otherwise make its IOCs and gateways send every value change of
+  // thousands of channels. The value shown is the one at the last alarm change.
+  const long events = !c->numbers.empty() ? DBE_VALUE
+      : c->text ? DBE_VALUE | DBE_ALARM : DBE_ALARM;
   report(ca_create_subscription(type, 1, c->id, events, update, c, &c->subscription),
          "Subscribe " + c->name);
 }
@@ -399,12 +403,20 @@ void ChannelAccess::update(event_handler_args a) {
   c->owner->defer(std::move(callback));
 }
 void ChannelAccess::connected(Channel* c, long op) {
-  if (clearing || c->cancelled)
+  if (clearing)
+    return;
+  c->awaitingUpdate = true;
+  // Only a first connection is progress. Repeated reconnections of one PV must
+  // not keep postponing the report of others that are missing.
+  if (op == CA_OP_CONN_UP && c->connectionDeadline) {
+    c->connectionDeadline = 0;
+    connectionQuietUntil = monotonicNow() + 1000;
+  }
+  if (c->cancelled)
     return;
   if (options.debug)
     debugLog(true, "CA", c->name + (op == CA_OP_CONN_UP ? " connected" : " disconnected"));
   if (op == CA_OP_CONN_UP) {
-    c->connectionDeadline = 0;
     subscribe(c);
     rightsChanged(c);
   } else if (op == CA_OP_CONN_DOWN) {
@@ -434,6 +446,7 @@ void ChannelAccess::rightsChanged(Channel* c) {
     // A cached alarm predates the access gap. Replaying it on recovery can
     // dispatch false commands/outputs before the IOC's current event arrives.
     c->haveLast = false;
+    c->awaitingUpdate = true;
     numericUnavailable(c, "No read access for PV");
     if (!self)
       return;
@@ -490,6 +503,10 @@ void ChannelAccess::rightsChanged(Channel* c) {
 void ChannelAccess::updated(Channel* c, const Callback& a) {
   if (clearing || c->cancelled)
     return;
+  // An event sent because reading is denied leaves the current alarm unknown;
+  // the server sends another when access returns.
+  if (ca_read_access(c->id))
+    c->awaitingUpdate = false;
   if (!a.data) {
     if (!c->numbers.empty())
       numericUnavailable(c, "Monitor failed: " + QString::fromLocal8Bit(ca_message(a.status)));
@@ -569,6 +586,23 @@ bool ChannelAccess::canWrite(const QString& name) const {
       return true;
   return false;
 }
+bool ChannelAccess::hasNumber(const QString& name, const void* tag) const {
+  for (auto c : channelsByName.value(name))
+    if (!c->cancelled && c->haveNumber &&
+        std::any_of(c->numbers.begin(), c->numbers.end(), [&](const auto& n) { return n.tag == tag; }))
+      return true;
+  return false;
+}
+bool ChannelAccess::updatePending(const QString& name, const void* tag) const {
+  const auto named = channelsByName.constFind(name);
+  if (named != channelsByName.cend())
+    for (auto c : *named)
+      if (c->alarm && !c->cancelled && c->tag == tag)
+        return c->connectionDeadline ||
+               (c->awaitingUpdate && c->subscription && ca_state(c->id) == cs_conn &&
+                ca_read_access(c->id));
+  return false;
+}
 bool ChannelAccess::put(const QString& n, double v, WriteKind kind) {
   if (options.debug)
     debugLog(true, "CA", QString("put %1 value=%2 kind=%3%4").arg(n).arg(v, 0, 'g', 17)
@@ -624,6 +658,7 @@ void ChannelAccess::cancel(const QString& n, const void* tag) {
       c->cancelled = true;
       c->recheckAccess = false;
       c->haveLast = false; // A later Add must not replay data from before Cancel.
+      c->awaitingUpdate = true;
       if (c->subscription) {
         ca_clear_subscription(c->subscription);
         c->subscription = nullptr;
@@ -695,7 +730,7 @@ void ChannelAccess::clear() {
     callbacks.clear();
   }
   recheckPending = false;
-  nextDeadline = 0;
+  nextDeadline = connectionQuietUntil = 0;
   pendingSeverity.clear();
   writeUnavailable.clear();
   initialAckWritten.clear();
@@ -749,7 +784,7 @@ void ChannelAccess::poll() {
     }
   }
   // CA does not send an initial disconnect callback for a PV that never existed.
-  if (nextDeadline && now >= nextDeadline) {
+  if (nextDeadline && now >= qMax(nextDeadline, connectionQuietUntil)) {
     nextDeadline = 0;
     for (auto serial : snapshot()) {
       auto c = channelsBySerial.value(serial);
