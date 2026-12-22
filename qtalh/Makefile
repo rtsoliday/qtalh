@@ -5,7 +5,9 @@ EPICS_REQUIRED_LIBS := pvAccess pvData ca Com
 include ../Makefile.rules
 ifeq ($(OS),Linux)
   # Harden QtALH executables without changing the shared library build rules.
-  CXXFLAGS += -fstack-protector-strong -fPIE
+  # Keep -fPIC: objects built with -fPIE get private copies of Qt data, which
+  # breaks Qt built with reduced relocations. -pie links -fPIC objects as well.
+  CXXFLAGS += -fstack-protector-strong
   LDFLAGS += -pie -Wl,-z,relro,-z,now
 endif
 OBJ_DIR = O.$(OS)-$(ARCH)-qt$(QT_VERSION)

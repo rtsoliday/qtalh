@@ -149,9 +149,11 @@ Windows x64, at the content of commit 0b047bf: a clean application build and
 1,390 checks passed, with 17 skips. The 1.0.0 audit corrections F-901 to F-933
 that followed were verified only on Linux x86-64 with Qt 5.15.9 (code at
 3664e13). The 1.1.0 changes since v1.0.0 were built and tested only on Linux
-x86-64 with GCC 11.3.0, Qt 5.15.9 and EPICS Base 7.0.8; The 1.2.0
-changes were also tested only on Linux x86-64 with Qt 5.15.9. Windows, macOS and
-Qt 6 builds of 1.1.0 and 1.2.0 are not yet verified. See the [test guide](qtalh/tests/README.md) for results and limitations.
+x86-64 with GCC 11.3.0, Qt 5.15.9 and EPICS Base 7.0.8. The 1.2.0
+changes were tested on Linux x86-64 with Qt 5.15.9. Their core, IOC, pvAccess,
+notification and analytics suites also passed with Qt 6.7.3 on 2026-12-22; that
+Qt had no Multimedia module, so the Qt 6 application was not built. Windows and
+macOS builds, and complete Qt 6 builds, of 1.1.0 and 1.2.0 are not yet verified. See the [test guide](qtalh/tests/README.md) for results and limitations.
 The Windows flags explicitly enable
 `/Zc:lambda` so older MSVC 2022 versions can compile Qt 6.11's generated moc
 code in C++17 mode. Keep `/permissive-` for Qt; only the pvAccess implementation

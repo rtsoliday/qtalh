@@ -2,6 +2,7 @@
 # Build-configuration checks for Qt discovery (Linux). Nothing is compiled.
 # - A qmake6 found only through PATH must not be selected.
 # - PKG_CONFIG_PATH must not mix Qt modules from different installations.
+# - Objects are compiled with -fPIC, which Qt built with reduced relocations needs.
 # Usage: qtalh/tests/test_build.sh [EPICS_BASE=... EPICS_HOST_ARCH=...]
 # Arguments are passed to make; do not pass QT_VERSION, QMAKE6 or PKG_CONFIG.
 set -u
@@ -39,7 +40,7 @@ Cflags: -I\${includedir}/Qt$mod
 EOF
 done
 
-PRINT='print-qt-config: ; @echo "QT_VERSION=$(QT_VERSION)"; echo "QT_CFLAGS=$(QT_CFLAGS)"; echo "QT_LIBS=$(QT_LIBS)"; echo "MOC=$(MOC)"; echo "RCC=$(RCC)"; echo "QMAKE=$(QMAKE)"'
+PRINT='print-qt-config: ; @echo "QT_VERSION=$(QT_VERSION)"; echo "QT_CFLAGS=$(QT_CFLAGS)"; echo "QT_LIBS=$(QT_LIBS)"; echo "MOC=$(MOC)"; echo "RCC=$(RCC)"; echo "QMAKE=$(QMAKE)"; echo "CXXFLAGS=$(CXXFLAGS)"'
 query() {
   PATH="$STUB/bin:$PATH" \
     "$MAKE" -s --no-print-directory -C "$QTALH_DIR" ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"} "$@" \
@@ -58,6 +59,15 @@ elif echo "$out" | grep -qF "$STUB"; then
   fail "default discovery ignores a qmake6 on PATH" "$out"
 else
   pass "default discovery ignores a qmake6 on PATH"
+fi
+
+# With -fPIE the program copies Qt variables such as QCoreApplication::self. Qt 6
+# built with reduced relocations keeps using its own, so CA errors were lost.
+mode=$(echo "$out" | sed -n 's/^CXXFLAGS=//p' | grep -oiE -- '-fpi[ce]\b' | tail -1)
+if [ "$mode" = -fPIC ]; then
+  pass "objects are compiled with -fPIC"
+else
+  fail "objects are compiled with -fPIC" "last position-independent flag: '$mode'"
 fi
 
 if /usr/bin/pkg-config --exists Qt5Core Qt5Gui Qt5Widgets Qt5Network Qt5PrintSupport Qt5Multimedia; then

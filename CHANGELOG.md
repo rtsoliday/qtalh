@@ -71,6 +71,52 @@ Changes since 1.1.0:
   when a Force PV has masked one of its channels.
 - A disconnected channel no longer holds up the other alarms of a notification,
   and a lost connection pauses delivery even while a filter delays the ERROR.
+- Passive mode (`-S`) no longer runs `$SEVRCOMMAND` and `$STATCOMMAND` commands,
+  so a passive copy beside the active alarm handler does not repeat them.
+- `$SEVRPV` outputs are written again after their IOC restarts, even when the
+  alarm has not changed. Releasing Disable while a channel reconnects no longer
+  writes a brief 0 first.
+- Reloading a configuration keeps outstanding local alarms, including cleared
+  ones, for channels whose path is unchanged and unique. A message states how many
+  could not be kept.
+- **NoAck for One Hour** stays in effect when a Force PV acts. When it ends, the
+  channel takes the NoAck setting of the last force or reset. A manual NoAck
+  change takes that channel out of the timer.
+- Acknowledging a communication error no longer acknowledges an IOC alarm with
+  it; acknowledge that alarm separately. A repeated outage after a NoAck release
+  needs acknowledgement again.
+- Acknowledging selected rows skips channels that show nothing to acknowledge.
+- An alarm filter whose delay has just ended is applied before a Force PV change.
+- `$BEEPSEVERITY NO_ALARM` is ignored, as in ALH. Calculation inputs named `nan` or
+  `inf` are read as PV names.
+- `pva://` PVs resume after a monitor fails, treat the prefix alike in upper and
+  lower case, and no longer open a write channel for cancelled alarms. Up to
+  16,384 updates are buffered, instead of 4,096.
+- Notification subscriptions for ERROR also report lost connections in global mode.
+  A webhook reply cut off after an HTTP 2xx status is retried. A mail program that
+  hangs no longer freezes the window.
+- Workstations sharing a log directory over NFS use one saved position for a
+  circular alarm log, so its order survives a change of workstation. File locks
+  also work on file systems without open file description locks.
+- Log searches read dated files in date order, so a search that reaches its limit
+  has no gap in the middle.
+- Runtime Overrides lists edited Force PVs and can restore them. Restoring a mask
+  there also ends its NoAck timer.
+- A branch that reappears under a display filter is expanded, so a new alarm is
+  not hidden in it. The arrow keys work after clicking a mask or beep cell.
+- The Properties window and Save refuse node names that are empty or contain spaces.
+- Analytics and notification scope lists show only groups when a configuration has
+  more than 500 channels. Analytics resumes quiet channels after a clock change.
+- SDDS alarm snapshots contain the displayed unacknowledged severity, not zero.
+- `medm` is also replaced by `qtedm` after variable assignments and `(`.
+- `-fn` and `ALHMAINFONT` accept names such as `9x15` and X fonts given in points.
+- `qtalh_printer` prints INVALID alarms in their own color on `hp_color` printers.
+  On Linux, `qtalh_DB` stops waiting for an unreachable server after 10 seconds.
+- Without a display (`-platform offscreen` or `minimal`), a missing configuration
+  ends QtALH with an error instead of waiting for a file to be chosen.
+- Builds with some Qt 6 installations on Linux no longer lose Channel Access error
+  messages. This affected 1.1.0. Qt outside the system directories is found at run
+  time without `LD_LIBRARY_PATH`.
 
 ## 1.1.0
 
