@@ -151,6 +151,58 @@ private slots:
       chooseFile(window.get(), "Alarm Configuration File", temp.path(), "Configuration (*.alhConfig)");
     }
   }
+  // Qt's X11 plugin would load the OpenGL driver, about 25 MB, for nothing.
+  void openGLIsNotLoaded_data() {
+    QTest::addColumn<QByteArray>("chosen");
+    QTest::newRow("default") << QByteArray();
+    QTest::newRow("chosen-by-user") << QByteArray("xcb_egl");
+  }
+  void openGLIsNotLoaded() {
+#ifndef Q_OS_LINUX
+    QSKIP("Reads /proc and applies to Qt's X11 plugin");
+#else
+    if (QGuiApplication::platformName() != "xcb") QSKIP("Requires an X11 display");
+    QFETCH(QByteArray, chosen);
+    QTemporaryDir tmp;
+    const int port = 32000 + QCoreApplication::applicationPid() % 10000;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("QT_XCB_GL_INTEGRATION");
+    if (!chosen.isEmpty()) env.insert("QT_XCB_GL_INTEGRATION", chosen);
+    env.insert("EPICS_CA_AUTO_ADDR_LIST", "NO");
+    env.insert("EPICS_CA_ADDR_LIST", "127.0.0.1:" + QString::number(port));
+    env.insert("EPICS_CA_SERVER_PORT", QString::number(port));
+    env.insert("EPICS_CA_REPEATER_PORT", QString::number(port + 1));
+    for (const auto& setting : isolatedEpicsSettings(port)) env.insert(setting.first, setting.second);
+    TestCaRepeater repeater;
+    QVERIFY(repeater.start(EPICS_TEST_BIN, port + 1));
+    // The channel never connects, so its group runs the command.
+    const auto path = tmp.filePath("opengl.alhConfig"), output = tmp.filePath("environment");
+    QFile config(path);
+    QVERIFY(config.open(QIODevice::WriteOnly));
+    config.write("GROUP NULL root\n$SEVRCOMMAND UP_ERROR env > '" + output.toLocal8Bit() +
+                 "'; echo complete >> '" + output.toLocal8Bit() + "'\nCHANNEL root qtalh_visual:missing\n");
+    config.close();
+    Child runtime;
+    runtime.setProcessEnvironment(env);
+    runtime.start(QCoreApplication::applicationDirPath() + "/qtalh",
+                  {"-D", "-s", "-mainwindow", "-noerrorpopup", "-platform", "xcb", path});
+    QVERIFY(runtime.waitForStarted());
+    QFile environment(output);
+    QByteArray text;
+    QTRY_VERIFY_WITH_TIMEOUT((environment.close(), environment.open(QIODevice::ReadOnly) &&
+                              (text = environment.readAll()).endsWith("complete\n")), 15000);
+    QCOMPARE(text.contains("QT_XCB_GL_INTEGRATION="), !chosen.isEmpty());
+    if (!chosen.isEmpty()) {
+      QVERIFY(text.contains("QT_XCB_GL_INTEGRATION=" + chosen + '\n'));
+      return;
+    }
+    QFile maps(QString("/proc/%1/maps").arg(runtime.processId()));
+    QVERIFY(maps.open(QIODevice::ReadOnly));
+    const auto loaded = maps.readAll();
+    QVERIFY(loaded.contains("libqxcb.so")); // The X11 plugin itself is in use.
+    QVERIFY(!loaded.contains("/xcbglintegrations/"));
+#endif
+  }
   void reference() {
 #ifdef Q_OS_WIN
     QSKIP("The Motif reference comparison requires X11");

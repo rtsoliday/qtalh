@@ -1021,7 +1021,7 @@ private slots:
     QVERIFY(saved.contains("first-alarm"));
     QCOMPARE(int(saved.count('\n')), kept);
     for (int i = 0; i < 6; ++i)
-      QCOMPARE(saved.contains(QString("seed-%1\n").arg(i).toLatin1()), i >= 7 - kept);
+      QCOMPARE(saved.contains(QString("seed-%1").arg(i).toLatin1()), i >= 7 - kept); // May be padded.
   }
   void legacyCtimeRingRecovery_data() {
     QTest::addColumn<bool>("stale"); QTest::addColumn<int>("day");
@@ -1875,6 +1875,99 @@ private slots:
     QVERIFY(!other.sendBroadcast("cannot replace pending message"));
     QFile file(o.config + ".MESS"); QVERIFY(file.open(QIODevice::ReadOnly));
     QVERIFY(file.readAll().contains("RELOAD_FACILITY: recovered"));
+  }
+  void alarmRecordWidth_data() {
+    QTest::addColumn<bool>("xml");
+    QTest::newRow("text") << false;
+    QTest::newRow("xml") << true;
+  }
+  // A PV name too long for its column must not make every later record rewrite
+  // the whole circular log.
+  void alarmRecordWidth() {
+    QFETCH(bool, xml);
+    QTemporaryDir dir; Options o; o.lock = true; o.config = dir.filePath("config");
+    o.alarmFile = dir.filePath("alarm"); o.opmodFile = dir.filePath("opmod");
+    o.maxRecords = 4; o.xml = xml;
+    auto d = parseConfig("GROUP NULL root\nCHANNEL root pv\n"
+                         "CHANNEL root pv:with:a:name:wider:than:its:column\n"
+                         "CHANNEL root " + QString(600, 'x') + '\n');
+    State state;
+    auto write = [&](Logging& log, int channel, const QString& value) {
+      state.value = value; log.alarm(d.channels()[channel], state, 1000);
+    };
+    QFile file(o.alarmFile);
+    auto lines = [&] {
+      QList<QByteArray> result;
+      if (file.open(QIODevice::ReadOnly)) while (!file.atEnd()) result << file.readLine();
+      file.close();
+      return result;
+    };
+    auto widths = [&] {
+      QSet<int> result;
+      for (const auto& line : lines()) result << int(line.size());
+      return result;
+    };
+    auto values = [&] {
+      QList<QByteArray> result;
+      for (auto line : lines()) {
+        const int start = line.indexOf("v="), end = line.indexOf(';', start);
+        result << line.mid(start + 2, end - start - 2);
+      }
+      return result;
+    };
+    {
+      Logging log(o, "root");
+      write(log, 0, "v=1;"); write(log, 0, "v=2;"); write(log, 0, "v=3;"); write(log, 1, "v=4;");
+      QCOMPARE(values(), (QList<QByteArray>{"1", "2", "3", "4"}));
+      if (xml) { // Readers expect the line end right after the entry.
+        for (const auto& line : lines()) QVERIFY(line.endsWith("</entry>\n"));
+        QCOMPARE(widths().size(), 2);
+        return;
+      }
+      QCOMPARE(widths().size(), 1);
+      write(log, 0, "v=5;"); write(log, 0, "v=6;"); write(log, 0, "v=7;");
+      const auto size = file.size();
+      // Mark a record that is not being replaced. A whole-file rewrite from
+      // memory would remove the mark.
+      const qint64 mark = size / 4 + 2;
+      QVERIFY(file.open(QIODevice::ReadWrite)); QVERIFY(file.seek(mark));
+      const auto original = file.read(1);
+      QVERIFY(file.seek(mark)); QCOMPARE(file.write("#"), qint64(1)); file.close();
+      write(log, 0, "v=8;"); // Replaces the long record.
+      write(log, 1, "v=9;"); // Replaces a short one.
+      QVERIFY(file.open(QIODevice::ReadWrite)); QVERIFY(file.seek(mark));
+      QCOMPARE(file.read(1), QByteArray("#"));
+      QVERIFY(file.seek(mark)); QCOMPARE(file.write(original), qint64(1)); file.close();
+      QCOMPARE(file.size(), size); QCOMPARE(widths().size(), 1);
+      QCOMPARE(values(), (QList<QByteArray>{"9", "6", "7", "8"}));
+    }
+    const auto width = widths();
+    {
+      Logging log(o, "root"); // The width and ring position survive a restart.
+      write(log, 0, "v=10;");
+      QCOMPARE(values(), (QList<QByteArray>{"10", "7", "8", "9"})); // Oldest first, then 10 replaced 6.
+      QCOMPARE(widths(), width);
+      // One huge record keeps its own length instead of widening all others.
+      write(log, 2, "v=11;");
+      QCOMPARE(widths().size(), 2); QVERIFY(widths().contains(width.values().first()));
+      QVERIFY(values().contains("10")); QVERIFY(values().contains("11"));
+      for (int i = 12; i < 16; ++i) write(log, 0, QString("v=%1;").arg(i));
+      QCOMPARE(widths(), width);
+    }
+    // A log with mixed lengths, as written by ALH or an earlier QtALH.
+    {
+      QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      for (int i = 1; i <= 4; ++i)
+        file.write("01-Jan-2026 00:00:0" + QByteArray::number(i) + " : pv" + QByteArray(i % 2 * 20, 'x') +
+                   " NO_ALARM MAJOR v=" + QByteArray::number(i) + ";\n");
+      file.close();
+      QCOMPARE(widths().size(), 2);
+      Logging log(o, "root");
+      write(log, 0, "v=5;");
+      QCOMPARE(widths().size(), 1);
+      auto kept = values(); std::sort(kept.begin(), kept.end());
+      QCOMPARE(kept, (QList<QByteArray>{"2", "3", "4", "5"}));
+    }
   }
   void multilineAlarmRecords_data() {
     QTest::addColumn<bool>("xml"); QTest::addColumn<bool>("description");

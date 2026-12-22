@@ -262,7 +262,9 @@ bell on each console.
 
 EPICS Base reads the standard `EPICS_CA_*` environment variables.
 `QT_QPA_PLATFORM` selects Qt's display backend; `QT_PLUGIN_PATH` can locate
-plugins from a separate SDK. On Windows, `COMSPEC` selects the command shell
+plugins from a separate SDK. QtALH draws nothing with OpenGL and tells Qt's X11
+plugin not to load it, unless `QT_XCB_GL_INTEGRATION` is already set. Programs
+started by QtALH do not inherit that choice. On Windows, `COMSPEC` selects the command shell
 (default `cmd.exe`). Sound paths and an explicit relative `-Lfile` basename
 resolve from the process working directory, rather than `-f` or `-l`.
 Unknown switches and arbitrary Xt resource overrides are errors. CDEV and
@@ -677,7 +679,8 @@ explicit `-m`) already holds more records than the limit, the first alarm
 rewrites it with only the newest records and deletes the earlier ones; ALH
 appends to these files instead. To keep every existing record, for example when
 switching from ALH on a day it has already logged, copy the file first or use
-`-m 0`. Physical line order after wrapping is not chronological. Operation logs append without a record limit. Mask, Force PV,
+`-m 0`. Records in a circular text log are padded with trailing spaces to one
+width. Physical line order after wrapping is not chronological. Operation logs append without a record limit. Mask, Force PV,
 and beep-severity operation texts differ from ALH's wording; the
 [compatibility inventory](qtalh-compatibility.md) lists them. Their facility prefix uses the
 root group's alias, or its name if no alias is set, and follows alias changes on

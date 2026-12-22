@@ -210,7 +210,7 @@ test-ui-fusion: $(OBJ_DIR)/qtalh $(OBJ_DIR)/test_ui
 	QT_QPA_PLATFORM=offscreen QTALH_TEST_STYLE=fusion $(OBJ_DIR)/test_ui
 test-ui-motif: $(OBJ_DIR)/qtalh $(OBJ_DIR)/test_ui
 	QT_QPA_PLATFORM=offscreen QTALH_TEST_STYLE=motif $(OBJ_DIR)/test_ui
-test-visual: $(OBJ_DIR)/test_visual
+test-visual: $(OBJ_DIR)/qtalh $(OBJ_DIR)/test_visual
 	$(OBJ_DIR)/test_visual
 
 

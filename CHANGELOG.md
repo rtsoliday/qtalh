@@ -58,6 +58,11 @@ Changes since 1.1.0:
 - Operation-log lines without a group or channel have one space after `: :`, as
   in ALH.
 - Alarm Details shows dates and values on one line instead of cutting them off.
+- QtALH no longer loads the OpenGL driver, which it never used. Each process on
+  Linux uses about 25 MiB less memory.
+- A PV name too long for its log column no longer makes later alarms rewrite the
+  whole circular alarm log. Text records in a circular log are padded with
+  trailing spaces to one width.
 - A custom sound stops as soon as no alarm is audible, instead of playing to its
   end after a silence or acknowledgement.
 - Changes to the facility beep threshold are recorded in the operation log.

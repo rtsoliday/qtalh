@@ -11,6 +11,7 @@
 #include <QFileDialog>
 #include <QStyleFactory>
 #include <QTextStream>
+#include <QWindow>
 #include <epicsVersion.h>
 #include <clocale>
 namespace {
@@ -48,6 +49,33 @@ QString requestedPlatform(const QStringList& args) {
   const auto fromArg = requestedOptionValue(args, "-platform");
   return fromArg.isEmpty() ? qEnvironmentVariable("QT_QPA_PLATFORM") : fromArg;
 }
+// QtALH draws nothing with OpenGL, but Qt's X11 plugin loads the OpenGL driver
+// with the first widget window: about 25 MB per process with Mesa. Create this
+// before QApplication and call finish() after it. Qt then decides at once, on a
+// window that is never shown, and the variable is gone before QtALH can start
+// another program. A value set by the user is left alone and passed on.
+class SkipOpenGL {
+public:
+  SkipOpenGL() {
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
+    ours = !qEnvironmentVariableIsSet(Variable) && qputenv(Variable, "none");
+#endif
+  }
+  void finish() {
+    if (!ours) return;
+    if (QGuiApplication::platformName() == "xcb") {
+      QWindow window;
+      window.setSurfaceType(QSurface::RasterGLSurface); // As every widget window.
+      window.create();
+    }
+    qunsetenv(Variable);
+    ours = false;
+  }
+
+private:
+  static constexpr const char* Variable = "QT_XCB_GL_INTEGRATION";
+  bool ours = false;
+};
 // A desktop launcher discards stderr, and a missing alarm handler is easily
 // overlooked. ALH reports the same mistakes in a window. Requires QApplication.
 void showStartupFailure(const char* reason, bool editor, const QString& config = {}) {
@@ -135,7 +163,9 @@ int main(int argc, char** argv) {
     int qtArgc = platform.isEmpty() ? 1 : 3;
     char* qtArgv[] = {program.data(), platformFlag.data(), platform.data(), nullptr};
     qtArgv[qtArgc] = nullptr;
+    SkipOpenGL skipOpenGL;
     QApplication app(qtArgc, qtArgv);
+    skipOpenGL.finish();
     // QApplication adopts the user's locale on Unix. Keep C numeric parsing so
     // FORCEPV values, CALC literals and EPICS settings use '.' decimals, as in
     // legacy ALH and the headless modes above.

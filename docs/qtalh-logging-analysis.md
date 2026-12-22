@@ -48,8 +48,18 @@ reconstruct an exact cursor when no matching checkpoint exists. The experimental
 JSON metadata format is unsupported.
 
 Legacy [`filePrintf`](../alh/alLog.c) keeps a fixed-length circular cursor in
-memory and writes and flushes alarm records directly. QtALH also handles
-variable-length ring records and maintains recovery metadata. Before the
+memory and writes and flushes alarm records directly. A PV name longer than its
+28-character column makes a longer record, which ALH writes over the start of the
+next one. QtALH pads every text record in the ring with trailing spaces to the
+width of the longest, so replacing a record never moves the others. A record
+wider than any before it rewrites the file once. XML records and records over
+512 bytes keep their own length; replacing one with a record of another length
+still rewrites the file. Until 2026-12-22 QtALH did that for text records too.
+With srps, where 1,020 of 11,994 names are too long, an extreme load of
+2,400 alarms per second then wrote 118 MB/s and used 3.0% of a core. Padding
+reduced that to 0.6 MB/s and 1.5%; ALH wrote 0.6 MB/s and used 1.7%.
+
+QtALH also maintains recovery metadata. Before the
 October 2026 optimizations, profiling attributed about a third of QtALH's
 logged-update CPU to SHA-256 hashing for that metadata.
 

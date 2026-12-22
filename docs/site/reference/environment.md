@@ -21,6 +21,7 @@ QtALH reads its own path/font settings and uses EPICS Base (Channel Access and p
 | `USER` | Sender name in the `FROM: User=` line of `-B` broadcasts (**Action → Send Message…**, **Stop Alarm Logging…**, and **Reload Facility…**). |
 | `QT_QPA_PLATFORM` | Qt platform backend, such as `xcb` or `offscreen`. |
 | `QT_PLUGIN_PATH` | Additional Qt plugin directories, including a split Multimedia SDK. |
+| `QT_XCB_GL_INTEGRATION` | OpenGL support of Qt's X11 plugin. When unset, QtALH skips loading it, which saves about 25 MiB; programs started by QtALH are unaffected. |
 | `COMSPEC` | Windows command shell; defaults to `cmd.exe`. |
 
 Other standard `EPICS_CA_*` and `EPICS_PVA_*` variables are handled by EPICS Base. Names without the `pva://` prefix use Channel Access; see [pvAccess channels](/reference/configuration#pvaccess-channels). Build-time variables such as `EPICS_BASE`, `EPICS_HOST_ARCH`, `QT_VERSION`, and `QT_DIR` are covered in [Install & build](/get-started/install).

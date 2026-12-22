@@ -44,6 +44,35 @@ between rows do not isolate the marginal cost of enabling logging.
 comparison (2026-09-14, Intel Core i7-12700) is retained in
 [its raw trials](benchmarks/alh-vs-qtalh-current-2026-09-14.csv).
 
+## Memory, and CPU with production configurations (2026-12-22)
+
+These runs used copies of APS configurations with a private IOC, X11 rendering
+and file logging, on the same host. CPU is a percentage of one core over
+10 seconds. Resident memory includes shared libraries.
+
+| Workload | ALH CPU | QtALH CPU | ALH resident | QtALH resident |
+| --- | ---: | ---: | ---: | ---: |
+| One channel, idle | 0.54% | 0.07% | 11 MiB | 59 MiB |
+| Booster (1,048 channels), idle | 0.46% | 0.10% | 13 MiB | 63 MiB |
+| srps (11,994 channels), idle | 0.54% | 0.14% | 29 MiB | 110 MiB |
+| srps, 1% of channels toggling | 0.57% | 0.36% | 29 MiB | 111 MiB |
+| srps, 2,400 alarms per second | 1.7% | 1.5% | 28 MiB | 115 MiB |
+
+With ten APS configurations open at once, counting shared pages once, ALH used
+57 MiB and QtALH 263 MiB. The rest of the difference is mostly Qt and
+QtALH's per-channel state, analytics and source text.
+
+The measured QtALH includes two changes made that day. It no longer loads the
+OpenGL driver, which had added about 25 MiB per process (58 MiB for the ten
+configurations). It also pads circular-log records to one width; see
+[logging implementation](qtalh-logging-analysis.md). The published workload above
+uses only short PV names, so it never showed that cost.
+
+Before these changes, five minutes at 2,400 alarms per second made QtALH's private
+memory grow by 16 MiB while its analytics history filled; it then stayed level.
+The runs did not cover a real operator display. Raw trials are not included in
+this checkout.
+
 ## Effect of the October 2026 optimizations
 
 The same harness, host, and settings compared the QtALH build before and after

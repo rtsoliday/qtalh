@@ -102,6 +102,11 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
   std::deque<Hash> recordHashes;
   int limit = -1, nextRecord = 0;
   qint64 nextOffset = 0;
+  // Every text record in the ring is padded to this width, so that replacing one
+  // never moves the records after it. Zero until the first write after opening
+  // or recovering the file. Unusually long records are stored as they are.
+  int recordWidth = 0;
+  static constexpr int MaximumRecordWidth = 512;
   bool master = false;
   QString positionError, checkpointLocation;
   // Checkpoint failure already reported during the current outage.
@@ -155,6 +160,28 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
     auto bytes = digest.data();
     for (int i = 0; i < int(hash.size()); ++i)
       bytes[i] = char(bytes[i] ^ hash[i]);
+  }
+  // XML records are not padded: readers expect a line end right after </entry>.
+  static bool canPad(const QByteArray& record) {
+    return record.size() <= MaximumRecordWidth && record.endsWith('\n') && !record.startsWith("<entry>");
+  }
+  // Adds spaces before the line end, as ALH's own last column has.
+  bool pad(QByteArray& record) const {
+    if (record.size() >= recordWidth || !canPad(record)) return false;
+    record.insert(record.size() - 1, QByteArray(recordWidth - record.size(), ' '));
+    return true;
+  }
+  // Makes room for a wider record, or adopts the widest one of a recovered ring.
+  void widenRecords(const QByteArray& incoming) {
+    if (incoming.size() <= recordWidth || !canPad(incoming)) return;
+    recordWidth = incoming.size();
+    for (const auto& record : records)
+      if (canPad(record)) recordWidth = qMax(recordWidth, int(record.size()));
+    bool changed = false;
+    for (auto& record : records) changed |= pad(record);
+    if (!changed) return;
+    rebuildFingerprint();
+    recoveryRewrite = true;
   }
   void rebuildFingerprint() {
     digest.fill(0);
@@ -428,6 +455,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       positionSequence = result.sequence; nextPositionSlot = result.nextSlot;
       limit = recoveringMaximum;
       nextRecord = int(records.size()) == limit ? 0 : int(records.size());
+      recordWidth = 0;
       rebuildFingerprint(); recoveryRewrite = true;
     }
     // A shared file can switch between unlimited and bounded windows. Disable
@@ -485,30 +513,34 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       positionSequence = result.sequence; nextPositionSlot = result.nextSlot;
       limit = maximum;
       nextRecord = int(records.size()) == maximum ? 0 : int(records.size());
+      recordWidth = 0;
       rebuildFingerprint(); recoveryRewrite = true;
     }
+    widenRecords(bytes);
+    QByteArray entry = bytes;
+    pad(entry);
     bool rewrite = recoveryRewrite;
     recoveryRewrite = false;
     const bool replaced = nextRecord < int(records.size());
     const QByteArray previousRecord = replaced ? records[nextRecord] : QByteArray();
     const Hash previousHash = replaced ? recordHashes[nextRecord] : Hash{};
     const qint64 previousOffset = nextOffset;
-    const auto hash = recordHash(nextRecord, bytes);
+    const auto hash = recordHash(nextRecord, entry);
     if (replaced) {
-      rewrite |= records[nextRecord].size() != bytes.size();
+      rewrite |= records[nextRecord].size() != entry.size();
       toggle(recordHashes[nextRecord]);
-      records[nextRecord] = bytes;
+      records[nextRecord] = entry;
       recordHashes[nextRecord] = hash;
     } else {
-      records.push_back(bytes);
+      records.push_back(entry);
       recordHashes.push_back(hash);
     }
     toggle(hash);
 
     bool ok = true;
     if (rewrite) {
-      // Variable-length records (notably XML) must not overwrite part of the
-      // following record. Fixed-length records retain the inexpensive ring write.
+      // XML and unusually long records vary in length and must not overwrite part
+      // of the following record. Padded records retain the inexpensive ring write.
       ok = file.seek(0);
       for (const auto& record : records)
         if (ok)
@@ -519,7 +551,7 @@ struct AlarmLogFile : std::enable_shared_from_this<AlarmLogFile> {
       for (int i = 0; i <= nextRecord; ++i)
         nextOffset += records[i].size();
     } else {
-      ok = file.seek(nextOffset) && file.write(bytes) == bytes.size();
+      ok = file.seek(nextOffset) && file.write(entry) == entry.size();
       nextOffset = file.pos();
     }
     ok = ok && file.flush();
