@@ -3816,6 +3816,10 @@ $GUIDANCE https://example.invalid/guide
     saveConfig(d, dir.filePath("saved"));
     QCOMPARE(read("saved"), QByteArray("GROUP NULL root\nGROUP NULL K\xfc" "hlung\n"
                                        "CHANNEL K\xfc" "hlung pv2\n"));
+#ifdef Q_OS_WIN
+    // windows-utf8.manifest makes UTF-8 the locale encoding of each program.
+    QCOMPARE(QString::fromLocal8Bit("K\xc3\xbchler"), QString::fromUtf8("K\xc3\xbchler"));
+#endif
     // Valid locale text, including a literal U+FFFD, keeps its encoding.
     const QByteArray utf8 = "GROUP NULL root\nCHANNEL root pv -----\n$ALIAS K\xc3\xbchler \xef\xbf\xbd\n";
     QVERIFY(write("utf8", utf8));

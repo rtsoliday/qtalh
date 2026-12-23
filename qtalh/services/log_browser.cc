@@ -341,6 +341,9 @@ LiveLogUpdate readLiveLog(const LiveLogCursor& previous, const QString& path,
     while (!file.atEnd()) {
       if (cancelled && cancelled()) { result.retry = true; return result; }
       auto row = file.readLine(LiveLogMaximumBytes + 1);
+      // Qt 6.9 and later leave the maximum size allocated for every line. The
+      // tails below keep thousands of lines, and Windows commits that memory.
+      row.squeeze();
       result.bytesRead += row.size();
       if (row.isEmpty() && file.error() != QFileDevice::NoError) {
         result.error = file.errorString(); return result;

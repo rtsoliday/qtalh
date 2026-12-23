@@ -62,6 +62,8 @@ it while monitoring continues, and so does **File → Close**. Closing the compa
 window or using **File → Exit** asks for confirmation before stopping that runtime.
 With `-mainwindow`, closing the main window asks as well. The compact
 window comes to the front with every alarm beep; silencing the alarm stops this.
+On Windows it rises above other windows but stays behind the one you are working
+in, because Windows does not let a background program cover that window.
 Its title begins with the facility name, to tell several systems apart in a task
 bar. Logging out of the desktop ends QtALH without a question, except that an
 editor with unsaved changes asks whether to save them.
@@ -429,7 +431,8 @@ The configuration and all files read through `INCLUDE` share a 32 MiB input
 limit. QtALH rejects a larger input, including one supplied through a pipe.
 Save checks the encoded output against the same limit before replacing a file.
 
-Configuration files are read in the locale encoding (normally UTF-8). A file,
+Configuration files are read in the locale encoding (normally UTF-8, and always
+UTF-8 on Windows, whatever the system code page). A file,
 or an included file, that is not valid in that encoding is read as ISO-8859-1
 instead, so legacy Latin-1 names, aliases, guidance, and command text display
 correctly rather than as U+FFFD replacement characters. Such a configuration

@@ -134,6 +134,16 @@ and EPICS `bin` directories to `PATH`; add the Qt and Multimedia `plugins`
 directories to `QT_PLUGIN_PATH` when using a split SDK. The launcher sets these
 for its test processes. For distribution, use Qt's `windeployqt` and include the
 EPICS `ca.dll`, `Com.dll`, `pvAccess.dll`, and `pvData.dll` runtime libraries.
+A build that found an SDDS installation, such as a sibling `SDDS` checkout, does
+not start without `SDDS1.dll`, `rpnlib.dll`, `mdbmth.dll`, `mdblib.dll` and
+`lzma.dll`: add the SDDS `bin/Windows-x86_64` directory to `PATH`, ahead of any
+installed SDDS toolkit, whose older DLLs can end the program. The launcher does so
+for its tests. Include these files, with the Visual C++ OpenMP runtime
+`VCOMP140.DLL`, in a distribution.
+
+`windows-utf8.manifest` is embedded in every program. It makes UTF-8 the code page
+of the process, so configurations, logs and PV names with non-ASCII text are
+read and written as on Linux and macOS. It needs Windows 10 version 1903 or later.
 
 Windows supports the main Qt application, Channel Access, pvAccess, alarm audio, file
 logging, master/slave locks and file broadcasts. Configured shell commands use
@@ -152,8 +162,11 @@ that followed were verified only on Linux x86-64 with Qt 5.15.9 (code at
 x86-64 with GCC 11.3.0, Qt 5.15.9 and EPICS Base 7.0.8. The 1.2.0
 changes were tested on Linux x86-64 with Qt 5.15.9. Their core, IOC, pvAccess,
 notification and analytics suites also passed with Qt 6.7.3 on 2026-12-22; that
-Qt had no Multimedia module, so the Qt 6 application was not built. Windows and
-macOS builds, and complete Qt 6 builds, of 1.1.0 and 1.2.0 are not yet verified. See the [test guide](qtalh/tests/README.md) for results and limitations.
+Qt had no Multimedia module, so the Qt 6 application was not built. A complete
+1.2.0 build with MSVC 2022, Qt 6.12.0 and EPICS Base 7.0.10.1-DEV passed
+`build-windows.bat test` on Windows x64 on 2026-12-22: 1,740 checks, with 30 skips.
+No macOS results for 1.1.0 or 1.2.0 are recorded here. See the
+[test guide](qtalh/tests/README.md) for results and limitations.
 The Windows flags explicitly enable
 `/Zc:lambda` so older MSVC 2022 versions can compile Qt 6.11's generated moc
 code in C++17 mode. Keep `/permissive-` for Qt; only the pvAccess implementation
@@ -228,10 +241,11 @@ compression libraries and their link dependencies must also be usable. Missing
 or incomplete installations silently omit the export controls. Availability is
 rechecked on subsequent builds without requiring `make clean`. Set both explicit
 directory overrides to nonexistent paths to build without SDDS. The detection is
-designed for Linux, macOS and Windows but has been verified only on Linux. SDDS
+designed for Linux, macOS and Windows and has been verified on Linux and Windows. SDDS
 is never required for normal operation, but an SDDS-enabled executable needs
 the shared libraries it was linked with at run time, such as GSL
 (`libgsl`, `libgslcblas`) for the sibling SDDS build; on Linux, check with `ldd`.
+The [Windows](#windows) section lists the DLLs of a Windows build.
 
 On RHEL-family systems the Qt 5 packages include `qt5-qtbase-devel`,
 `qt5-qtmultimedia-devel` and `libtirpc-devel`. On Debian-family systems they

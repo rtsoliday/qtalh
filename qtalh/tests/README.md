@@ -113,8 +113,33 @@ macOS builds, the Motif/X11 visual comparison, Unix helper interoperability,
 or clean-machine distribution installation. Native print panels and physical
 audio/printer output were not tested. No continuous integration job builds or
 tests the application; the repository workflow builds only the documentation.
-The later audit corrections F-901 to F-933 have not been built or tested on
-Windows or macOS.
+The later audit corrections F-901 to F-933 are covered on Windows by the 1.2.0
+run below; no macOS result for them is recorded here.
+
+### Windows verification of 1.2.0 (2026-12-22)
+
+MSVC 2022, Qt 6.12.0 with its Multimedia module, EPICS Base 7.0.10.1-DEV and a
+sibling SDDS checkout. `build-windows.bat test 8` passed 1,740 checks with no
+failures and 30 skips:
+
+| Suite | Passed | Skipped |
+| --- | ---: | ---: |
+| Core | 562 | 14 |
+| Modern UI | 329 | 4 |
+| Classic UI | 323 | 10 |
+| Loopback IOC | 171 | 0 |
+| pvAccess | 89 | 0 |
+| Portable helpers | 146 | 2 |
+| Notifications | 80 | 0 |
+| Analytics | 32 | 0 |
+| SDDS | 8 | 0 |
+
+The Fusion UI suite, run in two halves, passed 331 checks with 4 skips. An earlier
+Fusion run on the same day ended once with a heap corruption error (0xC0000374) in
+`liveLogFollowsNewRecords`. It did not recur in more than 90 repeats of that test,
+and every UI test ran under full page heap without a memory error; the cause is
+not known. The physical audio output, native print panels and a distribution on
+a clean computer were not tested.
 
 ### Linux verification (2026-10-18)
 
@@ -158,8 +183,8 @@ SDDS diagnostic or link dependency; cleanup skipped probing. Existing core
 (464), analytics (29), modern UI (293), and focused classic analytics UI (5)
 checks passed. The UI run used `QT_GSTREAMER_PLAYBIN_AUDIOSINK=fakesink` because
 the host's default audio sink could not open its resource. Documentation built
-and passed local-link checks. These SDDS changes have not been built with Qt 6,
-macOS or Windows.
+and passed local-link checks. The 1.2.0 Windows run above built them with Qt 6; no
+macOS result is recorded here.
 
 ## macOS verification (2026-10-15)
 
@@ -346,7 +371,7 @@ program starts itself with `--alarm-sound`, and `QTALH_TEST_MUTE_SOUND` mutes it
 With Qt 5 on Linux the child uses GStreamer's `fakesink sync=true`; without `sync`
 a clip would end at once. Further cases cover a missing file and a player that hangs
 at the start or while playing. The child process has been tested on Linux with
-Qt 5 only, not yet on macOS, on Windows or with Qt 6.
+Qt 5 and on Windows with Qt 6; no macOS result is recorded here.
 
 On 2026-10-26, Linux Qt 5.15.9/GStreamer playback was also recorded from the
 desktop's PulseAudio output monitor at 48 kHz stereo, using

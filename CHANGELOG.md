@@ -29,7 +29,8 @@ Changes since 1.1.0:
   wait for their current alarms; the alarm log still records their recovery.
 - Error messages no longer block the program. The main window can be opened,
   and alarms acknowledged or silenced, while a message is open.
-- The compact window comes to the front with every alarm beep, as in ALH.
+- The compact window comes to the front with every alarm beep, as in ALH. On
+  Windows it stays behind the window in use.
 - An invalid configuration or command-line option at startup is shown in a
   window as well as on standard error, so a failed start from a desktop icon is
   not overlooked.
@@ -44,6 +45,12 @@ Changes since 1.1.0:
 - A Force PV whose value becomes NaN releases an `NE` mask, as in ALH.
 - The live log viewer opens large and busy logs at once, and keeps following new
   records when the scroll range changes.
+- On Windows, opening the live log viewer could use several gigabytes of memory
+  and end the program. This affected 1.1.0 built with Qt 6.9 or later.
+- On Windows, configurations and logs are UTF-8 whatever the system code page, as
+  on Linux and macOS, so names such as `café` are shown correctly. Text in the
+  system code page is read as ISO-8859-1 in a configuration, and is shown with
+  replacement characters in an existing log.
 - A full disk is reported once per outage instead of at every alarm. The operation
   log then states how many alarm records were not saved.
 - INVALID and ERROR indicators have a dark frame, so they stand out on a white

@@ -73,7 +73,15 @@ if ($Target -ne 'clean') {
       [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
     }
   }
-  $env:PATH = "$multimediaRoot\bin;$qtRoot\bin;$epicsRoot\bin\$epicsArch;$env:PATH;$cygwinBin;$(Split-Path $make)"
+  # The build prefers a sibling SDDS checkout. Its DLLs must be found before those
+  # of an installed SDDS toolkit, which can be older and end the program.
+  $sddsRoot = if ($env:SDDS_REPO) { $env:SDDS_REPO } else { Join-Path $repositoryRoot '..\SDDS' }
+  $sddsBin = Join-Path $sddsRoot 'bin\Windows-x86_64'
+  $sddsPath = ''
+  if (Test-Path -LiteralPath (Join-Path $sddsBin 'SDDS1.dll') -PathType Leaf) {
+    $sddsPath = (Resolve-Path -LiteralPath $sddsBin).Path + ';'
+  }
+  $env:PATH = "$multimediaRoot\bin;$qtRoot\bin;$epicsRoot\bin\$epicsArch;$sddsPath$env:PATH;$cygwinBin;$(Split-Path $make)"
   $env:QT_PLUGIN_PATH = "$multimediaRoot\plugins;$qtRoot\plugins"
   $arguments += @(('QT_DIR=' + $qtRoot.Replace('\', '/')), "QT_VERSION=$qtVersion",
                   ('QT_MULTIMEDIA_DIR=' + $multimediaRoot.Replace('\', '/')),

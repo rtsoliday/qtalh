@@ -63,7 +63,8 @@ inline bool scan(QFile& file, qint64 begin, qint64 end, bool retain,
   while (file.pos() < end) {
     if (stopped && stopped()) return true;
     const auto start = file.pos();
-    const auto chunk = file.readLine(qMin(qint64(64 * 1024), end - start) + 1);
+    auto chunk = file.readLine(qMin(qint64(64 * 1024), end - start) + 1);
+    chunk.squeeze(); // Qt 6.9 and later leave the maximum size allocated.
     if (chunk.isEmpty() || file.error() != QFileDevice::NoError) return false;
     if (!active || (lineStart && recordStart(chunk))) {
       if (active) finish(start);

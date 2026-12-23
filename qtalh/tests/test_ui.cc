@@ -15,6 +15,9 @@
 #include <unistd.h>
 #include <csignal>
 #include <cerrno>
+#else
+#include <windows.h>
+#include <psapi.h>
 #endif
 #include <QtWidgets>
 #include <alarm.h>
@@ -3375,9 +3378,15 @@ private slots:
     QTest::newRow("command-displays")
         << "$COMMAND medm -x a.adl;medm -x b.adl & cd ../adl && /usr/local/bin/medm 'c;medm.adl' | \"medm\" d.adl\n" << 5
         << "qtedm -x a.adl;qtedm -x b.adl & cd ../adl && qtedm 'c;medm.adl' | qtedm d.adl";
+    // A backslash escapes the separator for /bin/sh, but not for cmd.exe.
+#ifdef Q_OS_WIN
+    const QString escaped = "\\; qtedm";
+#else
+    const QString escaped = "\\; medm";
+#endif
     QTest::newRow("command-not-displays")
         << "$COMMAND xterm -e \"medm a.adl; medm b.adl\" ; echo medm \\; medm; exec medm c.adl; medmtool\n" << 5
-        << "xterm -e \"medm a.adl; medm b.adl\" ; echo medm \\; medm; exec medm c.adl; medmtool";
+        << "xterm -e \"medm a.adl; medm b.adl\" ; echo medm " + escaped + "; exec medm c.adl; medmtool";
     QTest::newRow("command-menu")
         << "$COMMAND !First!echo one!Second!MASTER_ONLY medm second.adl!\n" << 5
         << "First:\necho one\nSecond:\nMaster only:\nqtedm second.adl";
@@ -7569,6 +7578,29 @@ private slots:
     QCOMPARE(table->horizontalHeader()->sortIndicatorSection(), 4);
     QCOMPARE(column(4), (QStringList{"9", "10", "50", "100", "abc"}));
   }
+#ifdef Q_OS_WIN
+  void liveLogReaderMemory() {
+    // Qt 6.9 and later return each line with the maximum size allocated, which
+    // Windows charges in full: these 200 short records once took 800 MB.
+    QTemporaryDir dir;
+    const auto path = dir.filePath("log");
+    QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly));
+    for (int i = 0; i < 200; ++i) file.write(QByteArray::number(i) + '\n');
+    file.close();
+    auto peak = [] {
+      PROCESS_MEMORY_COUNTERS counters{};
+      return GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters)
+          ? qint64(counters.PeakPagefileUsage) : qint64(-1);
+    };
+    const auto before = peak();
+    const auto live = readLiveLog({}, path);
+    const auto after = peak();
+    QVERIFY(live.error.isEmpty());
+    QCOMPARE(live.lines.size(), 200);
+    QVERIFY(before > 0 && after > 0);
+    QVERIFY2(after - before < 64 * 1024 * 1024, qPrintable(QString::number(after - before)));
+  }
+#endif
   void expandedLiveLogBounds() {
     QCOMPARE(LiveLogMaximumRecords, 10000);
     QCOMPARE(LiveLogMaximumBytes, 2560 * 1024);
