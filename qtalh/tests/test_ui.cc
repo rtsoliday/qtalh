@@ -7390,7 +7390,11 @@ private slots:
     QVERIFY(raiseOpenFileLimit());
     struct rlimit now{};
     QCOMPARE(getrlimit(RLIMIT_NOFILE, &now), 0);
-    QCOMPARE(now.rlim_cur, now.rlim_max);
+    auto ceiling = now.rlim_max;
+#ifdef Q_OS_MACOS
+    ceiling = qMin(ceiling, rlim_t(OPEN_MAX)); // macOS allows no higher soft limit.
+#endif
+    QCOMPARE(now.rlim_cur, ceiling);
     QCOMPARE(inheritedOpenFileLimit(), qint64(1024));
     QCOMPARE(inheritedLimitShellPrefix(), QString("ulimit -S -n 1024 2>/dev/null; "));
     ChildProcess child;

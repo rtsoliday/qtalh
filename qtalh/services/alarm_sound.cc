@@ -223,6 +223,12 @@ int alarmSoundPlayer(int argc, char** argv) {
   setpgid(0, 0); // So that everything started here can be ended together.
 #endif
   QCoreApplication app(argc, argv);
+#ifdef Q_OS_MACOS
+  // Only the main thread, whose loop now exists. Qt applies this to every new
+  // thread, and the FFmpeg backend's playback threads stall under it: a clip
+  // reports that it is playing, but is never heard and never ends.
+  qunsetenv("QT_EVENT_DISPATCHER_CORE_FOUNDATION");
+#endif
   struct StdinState {
     std::atomic<bool> exiting{false};
     std::function<void(const std::string&)> command;
