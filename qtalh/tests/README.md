@@ -40,6 +40,19 @@ The RPC tests register a temporary program with an **already running** local
 rpcbind service; they do not start that service. Check availability with
 `rpcinfo -p localhost`.
 
+On macOS with Qt 6.11, also exercise the native Cocoa accessibility bridge
+(the offscreen suite skips this case):
+
+```sh
+make -C qtalh QT_VERSION=6 O.Darwin-arm64-qt6/test_ui
+QT_QPA_PLATFORM=cocoa qtalh/O.Darwin-arm64-qt6/test_ui cocoaSelectionSurvivesTableChanges
+```
+
+It queries native table hierarchies and selections while rows are inserted and
+removed. QtALH's version-gated workaround preserves Qt's ownership of table and
+cell interfaces when Cocoa retires their native representations; installed Qt
+libraries are not modified.
+
 On Linux with `xvfb-run` installed, run the visual suite on a private display:
 
 ```sh

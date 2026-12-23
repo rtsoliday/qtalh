@@ -33,6 +33,23 @@ QString localTime(qint64 ms) {
 }
 
 // ---- Active alarms ---------------------------------------------------------
+class ActiveAlarmDelegate : public QStyledItemDelegate {
+public:
+  using QStyledItemDelegate::QStyledItemDelegate;
+  void paint(QPainter* painter, const QStyleOptionViewItem& option,
+             const QModelIndex& index) const override {
+    auto selected = option;
+    const auto background = index.data(Qt::BackgroundRole).value<QColor>();
+    if ((option.state & QStyle::State_Selected) && background.isValid()) {
+      // Keep severity and acknowledgement colors when the rest of the row is
+      // highlighted. The normal style still draws focus and selection states.
+      selected.palette.setColor(QPalette::Highlight, background);
+      selected.palette.setColor(QPalette::HighlightedText,
+                                index.data(Qt::ForegroundRole).value<QColor>());
+    }
+    QStyledItemDelegate::paint(painter, selected, index);
+  }
+};
 struct ActiveRow {
   Node* node = nullptr;
   int severity = 0, unack = 0, status = 0;
@@ -402,6 +419,7 @@ void Window::showActiveAlarms() {
   proxy->setDynamicSortFilter(true);
   auto table = new QTableView;
   table->setObjectName("activeAlarmsTable");
+  table->setItemDelegate(new ActiveAlarmDelegate(table));
   table->setModel(proxy);
   table->setSelectionBehavior(QAbstractItemView::SelectRows);
   table->setSelectionMode(QAbstractItemView::ExtendedSelection);

@@ -31,6 +31,9 @@
 #include <cstdio>
 #include <cmath>
 using namespace alh;
+#ifdef Q_OS_MACOS
+int cocoaSelectedChildCount(QWidget*);
+#endif
 // Screenshot prefix: classic (motif), modern (default) or the selected Qt style.
 static QString artifactStyle() {
   const auto style = qEnvironmentVariable("QTALH_TEST_STYLE").toLower();
@@ -2308,6 +2311,47 @@ private slots:
     qInfo()<<"10,000-channel analytics dashboard first result, ms:"<<time.elapsed();
     QElapsedTimer reaction;reaction.start();table->setCurrentIndex(table->model()->index(9999,0));QCoreApplication::processEvents();
     QVERIFY(reaction.elapsed()<1000);
+  }
+
+  void configuredNotificationHints() {
+    QTemporaryDir dir;
+    for (bool withSubscription : {false, true}) {
+      const QString text = "GROUP NULL root\n$NOTIFY_WEBHOOK hook http://127.0.0.1:1/x\n" +
+          QString(withSubscription ? "$NOTIFY MAJOR hook\n" : "") + "CHANNEL root pv\n";
+      auto document = parseConfig(text);
+      document.filename = dir.filePath(withSubscription ? "rule.alh" : "destination.alh");
+      auto w = std::make_unique<Window>(std::move(document), options(false), false);
+      w->findChild<QAction*>("Notifications...")->trigger();
+      auto dialog = w->findChild<QDialog*>("notificationsDialog"); QVERIFY(dialog);
+      auto destinations = dialog->findChild<QListWidget*>("notificationDestinations");
+      QVERIFY(destinations);
+      bool found = false;
+      for (int i = 0; i < destinations->count(); ++i)
+        found |= destinations->item(i)->text().contains("hook (webhook) [configuration file]");
+      QVERIFY(found);
+      for (auto name : {"notificationSetupHint", "notificationDestinationHint"}) {
+        auto hint = dialog->findChild<QLabel*>(name); QVERIFY(hint);
+        QVERIFY(hint->text().contains("read-only"));
+        QVERIFY(hint->text().contains("personal", Qt::CaseInsensitive));
+        QVERIFY(!hint->text().startsWith("Add a destination first"));
+      }
+      if (withSubscription) {
+        // A personal destination changes only the in-memory draft here; it is
+        // not saved to the user's notification settings.
+        const int before = destinations->count();
+        QTimer::singleShot(0, dialog, [dialog] {
+          auto editor = dialog->findChild<QDialog*>("notificationDestinationEditor");
+          QVERIFY(editor);
+          editor->findChild<QLineEdit*>("destinationName")->setText("Personal test");
+          editor->findChild<QComboBox*>()->setCurrentText("webhook");
+          editor->findChild<QLineEdit*>("webhookUrl")->setText("http://127.0.0.1:1/test");
+          editor->accept();
+        });
+        dialog->findChild<QPushButton*>("addNotificationDestination")->click();
+        QCOMPARE(destinations->count(), before + 1);
+        QVERIFY(!dialog->findChild<QLabel*>("notificationSetupHint")->text().contains("first add"));
+      }
+    }
   }
 
   void notificationFirstRun() {
@@ -5185,6 +5229,40 @@ private slots:
     QVERIFY(tree->isExpanded(a)); QVERIFY(tree->isExpanded(b)); QVERIFY(tree->isExpanded(x));
   }
 
+  void cocoaSelectionSurvivesTableChanges() {
+#if !defined(Q_OS_MACOS) || QT_VERSION < QT_VERSION_CHECK(6, 11, 0) || QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    QSKIP("Regression for Qt 6.11 Cocoa accessibility");
+#else
+    if (QGuiApplication::platformName() != "cocoa")
+      QSKIP("Run with QT_QPA_PLATFORM=cocoa for native selection queries");
+    QAccessible::setActive(true); // Deliver model changes as with VoiceOver/Computer Use.
+    // Cache an empty native table, then add and select multiple columns. Cocoa
+    // may rebuild its rows while converting the first selected cell, deleting
+    // accessible siblings that the unpatched traversal still intends to visit.
+    QTreeView view;
+    QStandardItemModel model(0, 9);
+    view.setModel(&model);
+    view.setSelectionBehavior(QAbstractItemView::SelectRows);
+    view.setSelectionMode(QAbstractItemView::ExtendedSelection);
+    view.resize(1100, 300); // All nine columns must be visible to native AX.
+    view.show();
+    QCoreApplication::processEvents();
+    QCOMPARE(cocoaSelectedChildCount(&view), 0);
+    for (int rows : {2, 0, 3, 1}) {
+      model.setRowCount(rows);
+      for (int row = 0; row < rows; ++row)
+        for (int col = 0; col < 9; ++col)
+          model.setData(model.index(row, col), QString("%1:%2").arg(row).arg(col));
+      view.selectAll();
+      QCoreApplication::processEvents();
+      for (int query = 0; query < 3; ++query)
+        QVERIFY(cocoaSelectedChildCount(&view) >= 0);
+      // A second query must see the complete live selection after any rebuild.
+      QCOMPARE(cocoaSelectedChildCount(&view), rows * 9);
+    }
+#endif
+  }
+
   void cancelledRowSelection_data() {
     QTest::addColumn<bool>("editor");
     QTest::addColumn<bool>("treePane");
@@ -6220,6 +6298,28 @@ private slots:
     QVERIFY(displayed("transient"));
     engine.acknowledge(w->document().root.get());
     QVERIFY(displayed("acknowledged"));
+    // Changing filters and removing a recovered, selected row must repaint
+    // both panes even though other branches remain in alarm.
+    for (auto n : channels) engine.event(n, {0, 0, 0, 1, "0"});
+    engine.event(channels[0], {3, 2, 2, 1, "12"});
+    engine.event(channels[1], {3, 2, 2, 1, "12"});
+    engine.event(channels[3], {4, 1, 1, 1, "7"});
+    QVERIFY(displayed("filter-alarms"));
+    group->setCurrentIndex(group->model()->index(0, 2));
+    QAction *activeFilter = nullptr, *noFilter = nullptr;
+    for (auto action : w->findChildren<QAction*>()) {
+      if (action->text() == "Active Alarms Only") activeFilter = action;
+      if (action->text() == "No filter") noFilter = action;
+    }
+    QVERIFY(activeFilter && noFilter);
+    activeFilter->trigger();
+    QVERIFY(displayed("filter-on"));
+    engine.event(channels[0], {0, 0, 0, 1, "0"});
+    QVERIFY(displayed("filter-recovered"));
+    engine.acknowledge(channels[0]);
+    QVERIFY(displayed("filter-acknowledged"));
+    noFilter->trigger();
+    QVERIFY(displayed("filter-off"));
   }
   void phoebusHeadlessCommandLine() {
     QTemporaryDir dir;
@@ -6244,6 +6344,59 @@ private slots:
     QCOMPARE(run({"--from-phoebus", output, xml}), 1);
     QCOMPARE(loadConfig(output).channels().size(), 3); // A failed conversion preserves its destination.
   }
+  void classicDisabledButtonAppearance() {
+    if (!legacyAppearance()) QSKIP("Classic appearance only");
+    auto o = options(false); o.engine.passive = true;
+    auto w = std::make_unique<Window>(sample(), o, false);
+    w->show();
+    auto channel = w->document().channels().front();
+    w->alarmEngine().event(channel, {3, 2, 2, 1, "12"});
+    w->findChild<QAction*>("Active Alarms...")->trigger();
+    auto dialog = w->findChild<QDialog*>("activeAlarmsDialog"); QVERIFY(dialog);
+    auto table = dialog->findChild<QTableView*>("activeAlarmsTable"); QVERIFY(table);
+    QTRY_VERIFY(table->model()->rowCount() > 0);
+    table->selectRow(0);
+    auto button = dialog->findChild<QPushButton*>("activeAcknowledge"); QVERIFY(button);
+    QVERIFY(!button->isEnabled());
+    QVERIFY(button->palette().color(QPalette::Disabled, QPalette::ButtonText) !=
+            button->palette().color(QPalette::Active, QPalette::ButtonText));
+    const auto disabled = button->grab().toImage();
+    button->setEnabled(true); // Compare the same control and text, without invoking it.
+    const auto enabled = button->grab().toImage();
+    QCOMPARE(disabled.size(), enabled.size());
+    int changed = 0;
+    for (int y = 2; y < disabled.height() - 2; ++y)
+      for (int x = 2; x < disabled.width() - 2; ++x)
+        if (disabled.pixel(x, y) != enabled.pixel(x, y)) ++changed;
+    QVERIFY2(changed > 10, "Disabled and enabled button labels must render differently");
+  }
+
+  void activeAlarmSelectionColors() {
+    auto w = std::make_unique<Window>(sample(), options(false), false);
+    w->show();
+    auto channels = w->document().channels();
+    for (auto n : channels) w->alarmEngine().event(n, {0, 0, 0, 1, "0"});
+    w->alarmEngine().event(channels[0], {3, 2, 2, 1, "12"});
+    w->alarmEngine().event(channels[1], {4, 1, 1, 1, "7"});
+    w->findChild<QAction*>("Active Alarms...")->trigger();
+    auto dialog = w->findChild<QDialog*>("activeAlarmsDialog"); QVERIFY(dialog);
+    auto table = dialog->findChild<QTableView*>("activeAlarmsTable"); QVERIFY(table);
+    QTRY_COMPARE(table->model()->rowCount(), 2);
+    for (int row = 0; row < 2; ++row) {
+      table->selectRow(row);
+      QCoreApplication::processEvents();
+      const auto image = table->viewport()->grab().toImage();
+      const auto ratio = image.devicePixelRatio();
+      for (int column : {0, 1}) {
+        const auto index = table->model()->index(row, column);
+        const auto color = index.data(Qt::BackgroundRole).value<QColor>();
+        QVERIFY(color.isValid());
+        const auto point = table->visualRect(index).topLeft() + QPoint(4, 4);
+        QCOMPARE(image.pixelColor(qRound(point.x() * ratio), qRound(point.y() * ratio)), color);
+      }
+    }
+  }
+
   void activeAlarmList() {
     auto w = std::make_unique<Window>(sample(), options(false), false);
     w->show();

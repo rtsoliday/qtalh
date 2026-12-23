@@ -1,4 +1,5 @@
 #include "appearance.h"
+#include "cocoa_accessibility.h"
 #include "core/model.h"
 #include <cmath>
 namespace alh {
@@ -156,6 +157,7 @@ QPalette modernPalette(bool dark) {
 }
 }
 void initializeAppearance(const QString& name) {
+  installCocoaAccessibilityWorkaround();
   delete fontScaling.data();
   legacy = name.compare("motif", Qt::CaseInsensitive) == 0;
   if (!legacy) {
@@ -187,6 +189,9 @@ void initializeAppearance(const QString& name) {
   palette.setColor(QPalette::Shadow, QColor("#5f696d"));
   palette.setColor(QPalette::WindowText, Qt::black);
   palette.setColor(QPalette::ButtonText, Qt::black);
+  // The all-groups assignment above otherwise makes unavailable actions look
+  // enabled in the classic dialogs, including passive-mode acknowledgement.
+  palette.setColor(QPalette::Disabled, QPalette::ButtonText, QColor("#58666b"));
   palette.setColor(QPalette::Text, Qt::black);
   palette.setColor(QPalette::Base, Qt::white);
   palette.setColor(QPalette::Highlight, QColor("#82979f"));

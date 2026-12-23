@@ -302,6 +302,7 @@ void Window::showNotifications() {
   auto destinationHint = new QLabel(
       "First add an email or webhook destination, then create a subscription to choose "
       "which alarms to send and when.");
+  destinationHint->setObjectName("notificationDestinationHint");
   destinationHint->setWordWrap(true);
   dl->addWidget(destinationHint);
   dl->addWidget(destinations);
@@ -322,9 +323,24 @@ void Window::showNotifications() {
   auto test = new QPushButton("Send Test");
   test->setObjectName("testNotification");
   auto refresh = [=] {
-    setupHint->setText(draft->destinations.isEmpty()
-        ? "Add a destination first. Add subscription will guide you through creating one."
-        : "Add a subscription, then add a stage and check the destinations that should receive it.");
+    const bool hasConfiguredDestinations = !notifications->configured().destinations.isEmpty();
+    if (hasConfiguredDestinations) {
+      destinationHint->setText("Configuration-file destinations are read-only. "
+                               "Personal destinations are used for personal subscriptions.");
+      setupHint->setText(draft->destinations.isEmpty()
+          ? "Configuration-file subscriptions are read-only. To add a personal subscription, "
+            "first add a personal destination."
+          : "Configuration-file subscriptions are read-only. Personal subscriptions use "
+            "personal destinations.");
+    } else {
+      destinationHint->setText(draft->destinations.isEmpty()
+          ? "First add an email or webhook destination, then create a subscription to choose "
+            "which alarms to send and when."
+          : "Personal destinations are used for personal subscriptions.");
+      setupHint->setText(draft->destinations.isEmpty()
+          ? "Add a destination first. Add subscription will guide you through creating one."
+          : "Add a subscription, then add a stage and check the destinations that should receive it.");
+    }
     rules->clear();
     for (const auto& r : draft->subscriptions)
       if (r.configuration == notificationConfiguration(doc.filename)) {

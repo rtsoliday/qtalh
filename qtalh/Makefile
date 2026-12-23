@@ -99,6 +99,17 @@ CORE = core/analytics.cc core/model.cc core/config.cc core/engine.cc core/notifi
 SERVICES = services/alarm_sound.cc services/sdds_export.cc services/analytics.cc services/notifications.cc services/log_browser.cc services/channel_access.cc services/pv_access.cc services/pv_router.cc services/options.cc services/logging.cc services/ipc.cc services/process_limits.cc
 GUI = ui/analytics.cc ui/notifications.cc ui/appearance.cc ui/workflows.cc ui/tools.cc ui/window.cc ui/alarm_view.cc ui/dialogs.cc ui/help.cc ui/about_banner.cc main.cc
 OBJECTS = $(addprefix $(OBJ_DIR)/,$(CORE:.cc=.o) $(SERVICES:.cc=.o) $(GUI:.cc=.o)) $(OBJ_DIR)/resources.o
+ifeq ($(OS),Darwin)
+OBJECTS += $(OBJ_DIR)/ui/cocoa_accessibility.o
+QT_LIBS += -framework AppKit -lobjc
+$(OBJ_DIR)/ui/cocoa_accessibility.o: ui/cocoa_accessibility.mm ui/cocoa_accessibility.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(INCLUDES) $(QT_CFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(OBJ_DIR)/tests/cocoa_accessibility_probe.o: tests/cocoa_accessibility_probe.mm
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(INCLUDES) $(QT_CFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+$(OBJ_DIR)/test_ui: $(OBJ_DIR)/tests/cocoa_accessibility_probe.o
+endif
 PROD = qtalh qtalh_printer qtalh_DB
 .PHONY: all test test-core test-ui test-ioc test-helpers clean distclean
 $(OBJ_DIR)/qtalh: $(OBJECTS)
